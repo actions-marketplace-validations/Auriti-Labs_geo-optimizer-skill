@@ -15,11 +15,13 @@ Implements anti-SSRF protections:
 
 from __future__ import annotations
 
+import contextvars
 import functools
 import logging
 import socket
 import threading
 import time
+from collections.abc import Callable
 from urllib.parse import urljoin, urlparse
 
 import requests
@@ -35,6 +37,11 @@ MAX_RESPONSE_SIZE = 10 * 1024 * 1024
 
 # Maximum number of redirects to follow manually (anti-infinite loop)
 _MAX_REDIRECTS = 10
+
+# Total time one fetch may take, redirects and body included. The per-request timeout alone does not stop a
+# server that answers every read in time but sends the body a few bytes at a time.
+TOTAL_DEADLINE_SECONDS = 60.0
+_DEADLINE_ERROR = "Total time limit exceeded"
 
 # Chunk size for streaming (8 KB)
 _CHUNK_SIZE = 8192
@@ -126,6 +133,49 @@ def create_session_with_retry(
     return session
 
 
+_attempt_recorder: contextvars.ContextVar[Callable[[int], None] | None] = contextvars.ContextVar(
+    "_attempt_recorder", default=None
+)
+
+
+def set_attempt_recorder(
+    recorder: Callable[[int], None] | None,
+) -> contextvars.Token[Callable[[int], None] | None]:
+    """Register a context-local callback for recording HTTP attempt counts (#557)."""
+    return _attempt_recorder.set(recorder)
+
+
+def reset_attempt_recorder(token: contextvars.Token[Callable[[int], None] | None]) -> None:
+    """Reset the context-local attempt recorder (#557)."""
+    _attempt_recorder.reset(token)
+
+
+def _get_urllib3_retry_count(response: object) -> int:
+    """Extract urllib3 retry count from a response if available (#557)."""
+    raw = getattr(response, "raw", None)
+    if raw is not None:
+        retries = getattr(raw, "retries", None)
+        if retries is not None:
+            history = getattr(retries, "history", None)
+            if isinstance(history, (tuple, list)):
+                return len(history)
+    return 0
+
+
+def get_response_attempts(response: object | None = None) -> int:
+    """Read the attempt count from a response's urllib3 retry history (#557).
+
+    Returns the observed attempt count, or 1 if no retry history is available.
+    """
+    if response is not None:
+        from geo_optimizer.models.results import CachedResponse
+
+        if isinstance(response, CachedResponse) or getattr(response, "from_cache", False) is True:
+            return 1
+        return _get_urllib3_retry_count(response) + 1
+    return 1
+
+
 def with_retry(max_retries: int = _MAX_RETRIES, backoff_base: int = _BACKOFF_BASE):
     """Decorator per retry con backoff esponenziale sui transient failures.
 
@@ -143,8 +193,15 @@ def with_retry(max_retries: int = _MAX_RETRIES, backoff_base: int = _BACKOFF_BAS
         def wrapper(*args, **kwargs):
             last_exception = None
             for attempt in range(max_retries + 1):
+                recorder = _attempt_recorder.get()
+                if recorder is not None:
+                    recorder(attempt + 1)
                 try:
-                    return func(*args, **kwargs)
+                    result = func(*args, **kwargs)
+                    if recorder is not None:
+                        retries_count = _get_urllib3_retry_count(result)
+                        recorder(attempt + 1 + retries_count)
+                    return result
                 except _RETRYABLE_EXCEPTIONS as exc:
                     last_exception = exc
                     if attempt < max_retries:
@@ -224,7 +281,9 @@ class _PinnedIPAdapter(HTTPAdapter):
             return super().send(request, *args, **kwargs)
 
 
-def _stream_response(response: requests.Response, max_size: int) -> tuple[bytes | None, str | None]:
+def _stream_response(
+    response: requests.Response, max_size: int, deadline: float | None = None
+) -> tuple[bytes | None, str | None]:
     """Read the body in streaming while checking the size limit.
 
     Prevents DoS: downloads the body in chunks, stops if it exceeds max_size.
@@ -240,6 +299,8 @@ def _stream_response(response: requests.Response, max_size: int) -> tuple[bytes 
     total = 0
 
     for chunk in response.iter_content(chunk_size=_CHUNK_SIZE):
+        if deadline is not None and time.monotonic() > deadline:
+            return None, _DEADLINE_ERROR
         if chunk:
             total += len(chunk)
             if total > max_size:
@@ -268,7 +329,11 @@ def _guess_encoding(response: requests.Response, content: bytes) -> str:
 
 
 def fetch_url(
-    url: str, timeout: int = 10, max_size: int = MAX_RESPONSE_SIZE, headers: dict | None = None
+    url: str,
+    timeout: int = 10,
+    max_size: int = MAX_RESPONSE_SIZE,
+    headers: dict | None = None,
+    total_timeout: float | None = None,
 ) -> tuple[requests.Response | None, str | None]:
     """
     Fetch a URL with automatic retry on transient failures.
@@ -285,6 +350,8 @@ def fetch_url(
         headers: Optional header overrides for this request (e.g. a browser-like
             User-Agent). These are merged on top of the default headers, never
             bypassing anti-SSRF protections.
+        total_timeout: Total seconds the whole fetch may take, redirects and body included
+            (default: TOTAL_DEADLINE_SECONDS).
 
     Returns:
         tuple: (response, error_msg) where response is None on failure
@@ -298,7 +365,8 @@ def fetch_url(
         return None, f"Unsafe URL: {err}"
 
     # Phase 2: Fetch with DNS pinning + manual redirect + streaming
-    return _fetch_with_manual_redirects(url, timeout, max_size, pinned_ips, headers)
+    budget = TOTAL_DEADLINE_SECONDS if total_timeout is None else total_timeout
+    return _fetch_with_manual_redirects(url, timeout, max_size, pinned_ips, headers, time.monotonic() + budget)
 
 
 def _fetch_with_manual_redirects(
@@ -307,6 +375,7 @@ def _fetch_with_manual_redirects(
     max_size: int,
     pinned_ips: list[str],
     headers: dict | None = None,
+    deadline: float | None = None,
 ) -> tuple[requests.Response | None, str | None]:
     """Perform the fetch with manual redirect and SSRF revalidation on each hop.
 
@@ -345,17 +414,19 @@ def _fetch_with_manual_redirects(
         session.headers.update(headers)
 
     while redirect_count <= _MAX_REDIRECTS:
+        if deadline is not None and time.monotonic() > deadline:
+            return None, _DEADLINE_ERROR
         try:
             # stream=True: il body non viene scaricato immediatamente in RAM
             r = _execute_request(session, current_url, timeout)
         except requests.exceptions.Timeout as e:
-            _logger.warning("Timeout per %s dopo retry esponenziale: %s", current_url, e)
-            return None, f"Timeout ({timeout}s) dopo retry esponenziale"
+            _logger.warning("Timeout for %s after exponential retry: %s", current_url, e)
+            return None, f"Timeout ({timeout}s) after exponential retry"
         except requests.exceptions.ConnectionError as e:
-            _logger.warning("ConnectionError per %s dopo retry esponenziale: %s", current_url, e)
-            return None, "Connection failed dopo retry esponenziale"
+            _logger.warning("ConnectionError for %s after exponential retry: %s", current_url, e)
+            return None, "Connection failed after exponential retry"
         except Exception as e:
-            _logger.warning("Unexpected fetch error per %s: %s", current_url, e)
+            _logger.warning("Unexpected fetch error for %s: %s", current_url, e)
             return None, "Unexpected error during fetch"
 
         # Check Content-Length before downloading the body
@@ -408,6 +479,7 @@ def _fetch_with_manual_redirects(
                     session.headers.update(headers)
             continue
 
+        r.redirect_hops = redirect_count  # hops followed before this response; read by the audit
         # Final response: download body via streaming or from already-present buffer.
         # Real requests use r._content internally (bytes, or False while streaming).
         raw_content = getattr(r, "_content", False)  # noqa: SLF001
@@ -433,7 +505,7 @@ def _fetch_with_manual_redirects(
         # Body errors (truncated chunked body, corrupt gzip, read timeout) surface
         # here, after the request has returned: report them instead of raising.
         try:
-            content, err = _stream_response(r, max_size)
+            content, err = _stream_response(r, max_size, deadline)
         except requests.exceptions.RequestException as e:
             r.close()
             _logger.warning("Error while reading response body from %s: %s", current_url, e)

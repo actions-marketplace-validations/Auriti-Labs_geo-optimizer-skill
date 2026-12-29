@@ -26,8 +26,8 @@
 |-------|-----------------|
 | **CDN Crawler Access** | Does Cloudflare/Akamai/Vercel block GPTBot, ClaudeBot, PerplexityBot? |
 | **JS Rendering** | Is content accessible without JavaScript? SPA framework detection |
-| **WebMCP Readiness** | Chrome WebMCP support: `registerTool()`, `toolname` attributes, `potentialAction` schema |
-| **Negative Signals** | 8 anti-citation signals: CTA overload, popups, thin content, keyword stuffing, missing author, boilerplate ratio |
+| **WebMCP Readiness** | WebMCP (W3C draft, Chrome origin trial): `registerTool()` calls, declarative `toolname` attributes (explainer only), `potentialAction` schema |
+| **Negative Signals** | 8 anti-citation signals: CTA overload, popups, thin content, empty/placeholder links, keyword stuffing, missing author, boilerplate ratio |
 | **Prompt Injection Detection** | 8 manipulation patterns: hidden text, invisible Unicode, LLM instructions, HTML comment injection |
 | **Trust Stack Score** | 5-layer trust aggregation (Technical, Identity, Social, Academic, Consistency) — grade A-F |
 
@@ -40,6 +40,7 @@
 | `G-CANONICAL` | 3 | Exactly one absolute canonical in `<head>` matches the final URL. | https://developers.google.com/search/docs/crawling-indexing/consolidate-duplicate-urls |
 | `G-DATES` | 2 | Visible date agrees with datePublished/dateModified and is not in the future. | https://developers.google.com/search/docs/appearance/publication-dates |
 | `G-BYLINE` | 2 | Visible author or JSON-LD author is present, ideally linked to an author page. | https://developers.google.com/search/docs/fundamentals/creating-helpful-content |
+| `G-AUTHOR-ENTITY` | 0 | An Article author is a Person with a name and at least one `sameAs` URL; informational. A `url` without `sameAs` is not enough and gives a warning. | https://developers.google.com/search/docs/appearance/structured-data/article |
 | `G-LINKS` | 1 | Internal links use crawlable `<a href>` elements, with no `#/` routes. | https://developers.google.com/search/docs/crawling-indexing/javascript/javascript-seo-basics |
 | `G-VIEWPORT` | 1 | Meta viewport is present. | https://developers.google.com/search/docs/appearance/page-experience |
 | `G-SITEMAP` | 1 | `Sitemap:` is declared in robots.txt. | https://developers.google.com/search/docs/crawling-indexing/sitemaps/build-sitemap |
@@ -71,6 +72,9 @@ geo audit --sitemap https://yoursite.com/sitemap.xml --max-urls 25
 # Batch audit as JSON
 geo audit --sitemap https://yoursite.com/sitemap.xml --format json
 
+# Batch audit from a list (one URL per row, first column of a CSV)
+geo audit --urls-file urls.csv --max-urls 25
+
 # Compare with the legacy v1 rubric
 geo audit --url https://yoursite.com --score-version 1
 ```
@@ -81,6 +85,7 @@ geo audit --url https://yoursite.com --score-version 1
 |------|----------|-------------|
 | `--url` | Yes* | Full URL of the site to audit (must include `https://`) |
 | `--sitemap` | Yes* | XML sitemap URL to audit multiple pages in one run |
+| `--urls-file` | Yes* | Text or CSV file with one URL per row (first column) to audit multiple pages in one run, instead of `--sitemap`. A first row reading `url`, blank rows and `#` comments are skipped; a bare domain gets `https://`; URLs that are not public are skipped with a warning; limited by `--max-urls`; text or JSON output only |
 | `--format` | No | Output format: `text` (default), `json`, `rich`, `html`, `sarif`, `junit`, `github` |
 | `--max-urls` | No | Maximum number of sitemap URLs to audit in batch mode (default: `50`) |
 | `--max-pages` | No | With `--url`: find the site's sitemap and audit up to N of its pages (2-500), reporting the average. Same as `--sitemap` without needing the sitemap URL; text or JSON output only. Fails with exit 1 if no sitemap is found. A home-only score can differ from the page average by several points (observed 2026-10-16 on 14 sites: mean gap 8.9, median 5.9) |
@@ -88,9 +93,21 @@ geo audit --url https://yoursite.com --score-version 1
 | `--save-history` | No | Save the URL audit in local history (`~/.geo-optimizer/tracking.db`) |
 | `--regression` | No | Exit with code `1` if the score dropped vs the previous saved snapshot |
 | `--retention-days` | No | Retention window for local snapshots (default: `90`) |
-| `--score-version` | No | Scoring rubric version: `2` (default) or `1` (legacy) |
+| `--score-version` | No | Scoring rubric version: `5` (default; v4 plus robots judged on the page and strict schema visibility), `2` (the default until 4.26.0), `3` (v2 with robots.txt scored as access, opt-in), `4` (v3 plus schema scored by page type, opt-in) `6` (v5 plus an access gate, opt-in) or `1` (legacy) |
+| `--check-links` | No | Verify that internal links resolve. Sends up to 25 extra HTTP requests to the audited host; external links are never requested. Single page only (`--url`) |
 
 \* Use either `--url` or `--sitemap`.
+
+#### Empty links vs broken links
+
+Two different things, reported separately:
+
+- **Empty links** (`empty_links_count`, always computed): hrefs that point nowhere in
+  the markup — `href=""`, `#`, `javascript:void(0)`. No request is made.
+- **Broken links** (`broken_links_count`, only with `--check-links`): internal links
+  whose target answers `404`/`410`. Without the flag the field is `null`, meaning
+  *not verified* — which is not the same as zero. A `403`, `429`, `5xx` or a timeout
+  is treated as unverifiable and never counted as broken.
 
 ### Output Formats
 
@@ -117,7 +134,7 @@ Each section in the output maps to one of the 9 scoring categories:
 ▸ ROBOTS.TXT
 + ✅ GPTBot          allowed  (OpenAI — ChatGPT training)
 + ✅ OAI-SearchBot   allowed  (OpenAI — ChatGPT citations)  ← critical
-- ❌ ClaudeBot        MISSING                               ← critical
+- ❌ Claude-SearchBot MISSING                               ← critical
 - ❌ PerplexityBot    MISSING                               ← critical
 ```
 
@@ -178,7 +195,7 @@ The score is the sum of all points earned across **9 categories**, capped at 100
 
 | Category | Max Points | How it's scored |
 |----------|-----------|-----------------|
-| Google AI readiness | 20 | G-INDEX 5 + G-SNIPPET 5 + G-CANONICAL 3 + G-DATES 2 + G-BYLINE 2 + G-LINKS 1 + G-VIEWPORT 1 + G-SITEMAP 1; G-GENAI-CONTROL is manual (0pt) |
+| Google AI readiness | 20 | G-INDEX 5 + G-SNIPPET 5 + G-CANONICAL 3 + G-DATES 2 + G-BYLINE 2 + G-LINKS 1 + G-VIEWPORT 1 + G-SITEMAP 1; G-AUTHOR-ENTITY is informational (0pt); G-GENAI-CONTROL is manual (0pt) |
 | Robots.txt | 14 | 3pt found + 11pt all 4 citation bots allowed. 8pt partial credit if some bots allowed |
 | llms.txt | 6 | 3pt found + 1pt sections + 1pt links + 1pt llms-full.txt; ignored by Google Search |
 | Schema JSON-LD | 14 | 2pt any valid + 2pt richness + 2pt FAQPage + 2pt Article + 3pt Organization + 1pt WebSite + 2pt visible name match |
@@ -192,10 +209,10 @@ The score is the sum of all points earned across **9 categories**, capped at 100
 
 | Score | Label | Meaning |
 |-------|-------|---------|
-| 86-100 | Excellent | Fully optimized for AI citation engines |
-| 68-85 | Good | Well-optimized, minor gaps remain |
-| 36-67 | Foundation | Partially visible — key signals missing |
-| 0-35 | Critical | AI engines cannot reliably discover or cite you |
+| 86-100 | Excellent | Most readiness checks pass, few gaps remain |
+| 68-85 | Good | Solid technical readiness, some gaps remain |
+| 36-67 | Foundation | Partial readiness: key signals are missing |
+| 0-35 | Critical | Core signals for AI search are missing |
 
 ---
 
@@ -228,7 +245,7 @@ The score is the sum of all points earned across **9 categories**, capped at 100
 ▸ ROBOTS.TXT ─────────────────────────── 5 / 14
   ✅ robots.txt found
   ❌ OAI-SearchBot   MISSING   ← critical
-  ❌ ClaudeBot        MISSING   ← critical
+  ❌ Claude-SearchBot MISSING   ← critical
   ❌ PerplexityBot    MISSING   ← critical
 
 ▸ LLMS.TXT ───────────────────────────── 0 / 6

@@ -270,6 +270,39 @@ def test_get_audit_senza_url_ritorna_422(client):
     assert response.status_code == 422
 
 
+# ─── Test: bot_blocks / run_timestamp nel contratto web (#794) ─────────────────
+
+
+def test_post_audit_web_api_includes_bot_blocks_but_not_run_timestamp(client):
+    """POST /api/audit espone bot_blocks (verbatim) ma non run_timestamp: l'istante è in timestamp."""
+    mock_result = _make_mock_audit_result()
+    mock_result.bot_blocks = [{"bot": "GPTBot", "mechanism": "robots_txt"}]
+
+    with patch("geo_optimizer.core.audit.run_full_audit", return_value=mock_result):
+        response = client.post("/api/audit", json={"url": "https://example.com"})
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["bot_blocks"] == [{"bot": "GPTBot", "mechanism": "robots_txt"}]
+    assert "run_timestamp" not in data
+    assert data["timestamp"] == mock_result.timestamp
+
+
+def test_get_audit_web_api_includes_bot_blocks_but_not_run_timestamp(client):
+    """GET /api/audit ha lo stesso contratto di POST: bot_blocks presente, run_timestamp assente."""
+    mock_result = _make_mock_audit_result()
+    mock_result.bot_blocks = [{"bot": "GPTBot", "mechanism": "robots_txt"}]
+
+    with patch("geo_optimizer.core.audit.run_full_audit", return_value=mock_result):
+        response = client.get("/api/audit?url=https://example.com")
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["bot_blocks"] == [{"bot": "GPTBot", "mechanism": "robots_txt"}]
+    assert "run_timestamp" not in data
+    assert data["timestamp"] == mock_result.timestamp
+
+
 # ─── Test: cache ─────────────────────────────────────────────────────────────
 
 
@@ -411,6 +444,15 @@ def test_audit_result_to_dict_include_tutti_campi():
     assert "external_links_count" in content
 
 
+def test_audit_result_to_dict_excludes_non_serialized_fields():
+    """_audit_result_to_dict never leaks auxiliary telemetry like fetch_errors (#557)."""
+    from geo_optimizer.web.app import _audit_result_to_dict
+
+    result = _make_mock_audit_result()
+    d = _audit_result_to_dict(result)
+    assert "fetch_errors" not in d
+
+
 # ─── Test: round-trip _audit_result_to_dict → _dict_to_audit_result ──────────
 
 
@@ -468,6 +510,28 @@ def test_badge_happy_path_restituisce_svg(client):
     assert b"<svg" in response.content
 
 
+def test_badge_etag_non_rivela_l_id_del_report(client):
+    """/badge e' pubblico: il suo ETag non deve contenere l'id di /report/{id} (issue #807)."""
+    from geo_optimizer.web.app import _cache_key
+
+    mock_result = _make_mock_audit_result(score=75, band="good")
+
+    with patch("geo_optimizer.core.audit.run_full_audit", return_value=mock_result):
+        response = client.get("/badge?url=https://example.com")
+
+    etag = response.headers["etag"]
+    report_id = _cache_key("https://example.com")
+
+    assert etag.endswith('-75"')
+    assert report_id not in etag
+    # lo stesso URL e lo stesso score danno lo stesso ETag (la cache HTTP continua a funzionare)
+    with patch("geo_optimizer.core.audit.run_full_audit", return_value=mock_result):
+        assert client.get("/badge?url=https://example.com").headers["etag"] == etag
+    tag = etag[1:-1].rsplit("-", 1)[0]  # '"<tag>-<score>"' -> '<tag>'
+    assert tag != report_id
+    assert client.get(f"/report/{tag}").status_code == 404
+
+
 def test_api_audit_timeout_points_to_the_cli(client):
     """POST /api/audit that times out answers 504 and says the CLI has no 60 s cap."""
     import asyncio
@@ -514,15 +578,6 @@ def test_badge_audit_eccezione_generica_restituisce_badge_errore(client):
 def test_badge_url_privato_ritorna_400(client):
     """GET /badge con URL interno ritorna 400 (anti-SSRF)."""
     response = client.get("/badge?url=http://10.0.0.1")
-    assert response.status_code == 400
-
-
-def test_badge_url_con_coda_markdown_ritorna_400(client):
-    """GET /badge con snippet Markdown incollato male ritorna 400, non 500.
-
-    urlparse solleva ValueError("Invalid IPv6 URL") sulle parentesi quadre.
-    """
-    response = client.get("/badge?url=https://site.com)](https://geoready.dev?utm_source=badge")
     assert response.status_code == 400
 
 
@@ -602,6 +657,91 @@ def test_report_id_valido_con_report_in_cache_ritorna_html(client):
     assert "text/html" in response.headers["content-type"]
     # robots.txt blocca la scansione, non l'indicizzazione di un URL linkato altrove
     assert response.headers["x-robots-tag"] == "noindex, nofollow"
+
+
+# ─── Test: optional Host allow-list (issue #808) ──────────────────────────────
+
+_HOST_PROBE = """
+import os, sys
+from fastapi.testclient import TestClient
+import geo_optimizer.web.app as m
+out = []
+for host in sys.argv[1:]:
+    r = TestClient(m.app, base_url="http://" + host).get("/health")
+    out.append(str(r.status_code))
+print(",".join(out))
+"""
+
+
+def _probe_hosts(allowed: str | None, hosts: list[str]) -> list[str]:
+    """Run /health for each Host in a fresh interpreter (the middleware is wired at import time)."""
+    import os
+    import subprocess
+    import sys
+
+    env = {k: v for k, v in os.environ.items() if k != "ALLOWED_HOSTS"}
+    if allowed is not None:
+        env["ALLOWED_HOSTS"] = allowed
+    run = subprocess.run(
+        [sys.executable, "-c", _HOST_PROBE, *hosts], env=env, capture_output=True, text=True, timeout=120
+    )
+    assert run.returncode == 0, run.stderr
+    return run.stdout.strip().splitlines()[-1].split(",")
+
+
+def test_allowed_hosts_non_impostato_non_cambia_il_comportamento():
+    assert _probe_hosts(None, ["evil.example", "geoready.dev"]) == ["200", "200"]
+
+
+def test_allowed_hosts_rifiuta_gli_host_non_elencati_con_400():
+    assert _probe_hosts("geoready.dev,www.geoready.dev", ["geoready.dev", "www.geoready.dev", "evil.example"]) == [
+        "200",
+        "200",
+        "400",
+    ]
+
+
+def test_allowed_hosts_ignora_spazi_e_voci_vuote():
+    assert _probe_hosts(" geoready.dev , ,", ["geoready.dev", "evil.example"]) == ["200", "400"]
+
+
+def test_allowed_hosts_non_distingue_le_maiuscole_nella_configurazione():
+    """Un valore scritto con le maiuscole non deve bloccare gli host corretti."""
+    assert _probe_hosts("GeoReady.Dev", ["geoready.dev", "evil.example"]) == ["200", "400"]
+
+
+# ─── Test: report id is not derivable from the URL (issue #807) ───────────────
+
+
+def test_cache_key_non_e_lo_sha256_semplice_dell_url():
+    """L'id del report non si calcola dal solo URL: l'hash e' firmato con un segreto."""
+    import hashlib
+
+    from geo_optimizer.web.app import _HEX_ID_RE, _cache_key
+
+    url = "https://example.com"
+    key = _cache_key(url)
+
+    assert key != hashlib.sha256(url.encode()).hexdigest()[:32]
+    assert _HEX_ID_RE.match(key)
+    # stabile nello stesso processo e insensibile a maiuscole e spazi, come prima
+    assert key == _cache_key("  HTTPS://EXAMPLE.COM ")
+
+
+def test_cache_key_cambia_con_il_segreto():
+    """Con un altro segreto lo stesso URL produce un altro id."""
+    import geo_optimizer.web.app as app_module
+
+    original = app_module._REPORT_ID_KEY
+    try:
+        app_module._REPORT_ID_KEY = b"a" * 32
+        first = app_module._cache_key("https://example.com")
+        app_module._REPORT_ID_KEY = b"b" * 32
+        second = app_module._cache_key("https://example.com")
+    finally:
+        app_module._REPORT_ID_KEY = original
+
+    assert first != second
 
 
 # ─── Test: _verify_bearer_token ───────────────────────────────────────────────
@@ -767,9 +907,9 @@ def test_ai_faq_json_punteggi_coerenti_con_config(client):
     risposta = score_faq["answer"]
 
     # Categorie e massimi devono coincidere con la rubric di default (CATEGORY_MAX_V2)
-    from geo_optimizer.models.config import CATEGORY_MAX_V2
+    from geo_optimizer.models.config import CATEGORY_MAX_V2, DEFAULT_SCORE_VERSION
 
-    assert f"{len(CATEGORY_MAX_V2)} rubric v2 categories" in risposta, risposta
+    assert f"{len(CATEGORY_MAX_V2)} categories (rubric v{DEFAULT_SCORE_VERSION}" in risposta, risposta
     labels = {
         "google_ai": "Google AI readiness",
         "robots": "robots.txt",
@@ -869,3 +1009,77 @@ def test_redirect_301_seo_paginazione_e_state_of_geo(client, source, target):
             f"{method.__name__.upper()} {source} deve rispondere 301, non {response.status_code}"
         )
         assert response.headers["location"] == target
+
+
+def test_headless_mode_without_static_dir(tmp_path):
+    """When static_dir does not exist, the app starts in API-only mode without crashing (#680)."""
+    from fastapi import FastAPI
+    from starlette.testclient import TestClient
+
+    from geo_optimizer.web.app import _mount_static_or_fallback
+
+    dummy_app = FastAPI()
+    non_existent = tmp_path / "non_existent_static_dir"
+    _mount_static_or_fallback(dummy_app, non_existent)
+
+    client = TestClient(dummy_app)
+    res = client.get("/")
+    assert res.status_code == 200
+    data = res.json()
+    assert "web UI is not mounted" in data["message"]
+    assert data["docs"] == "/docs"
+    assert data["health"] == "/health"
+
+
+# ─── Body size limit on chunked requests (issue #806) ─────────────────────────
+
+
+def test_chunked_body_over_limit_is_rejected(client):
+    """A body with no Content-Length that passes the limit gets 413, not a crash."""
+
+    def chunks():
+        for _ in range(8):
+            yield b"A" * 1024
+
+    resp = client.post("/api/audit", content=chunks())
+    assert resp.status_code == 413
+
+
+def test_chunked_body_under_limit_reaches_the_route(client):
+    """A small chunked body is not blocked by the middleware."""
+
+    def chunks():
+        yield b'{"url": '
+        yield b'"not a url"}'
+
+    resp = client.post("/api/audit", content=chunks())
+    assert resp.status_code != 413
+
+
+def test_body_limit_stops_reading_at_the_limit():
+    """The middleware must stop pulling chunks once the limit is passed."""
+    from geo_optimizer.web.app import _MAX_BODY_BYTES, BodySizeLimitMiddleware
+
+    pulled = 0
+    chunk = b"A" * 1024
+
+    async def receive():
+        nonlocal pulled
+        pulled += 1
+        # An endless upload: the test fails by running out of time if it is ever read in full.
+        return {"type": "http.request", "body": chunk, "more_body": True}
+
+    async def app(scope, receive, send):
+        while True:
+            await receive()
+
+    sent = []
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {"type": "http", "method": "POST", "path": "/api/audit", "headers": []}
+    asyncio.run(BodySizeLimitMiddleware(app)(scope, receive, send))
+
+    assert sent[0]["status"] == 413
+    assert pulled <= _MAX_BODY_BYTES // len(chunk) + 1

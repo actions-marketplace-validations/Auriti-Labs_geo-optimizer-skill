@@ -38,7 +38,8 @@ from geo_optimizer.cli.scoring_helpers import (
 from geo_optimizer.cli.scoring_helpers import (
     signals_score as _signals_score,
 )
-from geo_optimizer.models.config import SCORE_BANDS
+from geo_optimizer.core.scoring import robots_unavailable
+from geo_optimizer.models.config import AI_TRAINING_ROBOTS_GROUP, JSON_SCHEMA_VERSION, SCORE_BANDS
 from geo_optimizer.models.results import (
     AnswerSnapshot,
     AnswerSnapshotArchive,
@@ -54,10 +55,17 @@ from geo_optimizer.models.results import (
 def format_audit_json(result: AuditResult) -> str:
     """Format AuditResult as JSON string."""
     data: dict[str, Any] = {
+        # Same contract version as the web API (docs/json-contract.md); consumers pin this key
+        "schema_version": JSON_SCHEMA_VERSION,
         "url": result.url,
         "timestamp": result.timestamp,
+        # Same instant as "timestamp" (set when this run's result was built),
+        # named explicitly for consumers that store many runs.
+        "run_timestamp": result.timestamp,
         "score": result.score,
         "band": result.band,
+        # Blocked AI bots and who blocks them: robots_txt, http or both
+        "bot_blocks": result.bot_blocks,
         # None on a successful audit; a message (e.g. "Connection failed",
         # "HTTP 503") when the site was unreachable — every check below is
         # then a default-empty AuditResult, not a real "everything failed"
@@ -88,6 +96,7 @@ def format_audit_json(result: AuditResult) -> str:
                     "has_website": result.schema.has_website,
                     "has_webapp": result.schema.has_webapp,
                     "has_faq": result.schema.has_faq,
+                    "has_visible_faq": result.schema.has_visible_faq,
                     "found_types": result.schema.found_types,
                 },
             },
@@ -161,7 +170,16 @@ def format_audit_json(result: AuditResult) -> str:
             "cta_count": result.negative_signals.cta_count,
             "has_popup_signals": result.negative_signals.has_popup_signals,
             "is_thin_content": result.negative_signals.is_thin_content,
+            # Empty/placeholder hrefs — no request was made to any target
+            "empty_links_count": result.negative_signals.empty_links_count,
+            "has_empty_links": result.negative_signals.has_empty_links,
+            # Verified broken targets — null means "not verified" (no --check-links),
+            # which is deliberately not the same as 0
             "broken_links_count": result.negative_signals.broken_links_count,
+            "has_broken_links": result.negative_signals.has_broken_links,
+            "broken_link_samples": result.negative_signals.broken_link_samples,
+            "links_checked_count": result.negative_signals.links_checked_count,
+            "links_check_truncated": result.negative_signals.links_check_truncated,
             "has_keyword_stuffing": result.negative_signals.has_keyword_stuffing,
             "has_author_signal": result.negative_signals.has_author_signal,
             "boilerplate_ratio": result.negative_signals.boilerplate_ratio,
@@ -228,6 +246,9 @@ def format_audit_json(result: AuditResult) -> str:
     if result.audit_duration_ms is not None:
         data["audit_duration_ms"] = result.audit_duration_ms
 
+    # Rubric v6 only: v1 to v5 keep exactly the keys they had.
+    if result.access_gate.status != "not_evaluated":
+        data["access_gate"] = asdict(result.access_gate)
     return json.dumps(data, indent=2)
 
 
@@ -257,7 +278,15 @@ def format_audit_text(result: AuditResult) -> str:
     lines.append("")
     lines.append(_section_header("1. ROBOTS.TXT — AI Bot Access"))
     if not result.robots.found:
-        lines.append("  ❌ robots.txt not found")
+        if result.score_version >= 3 and robots_unavailable(result.robots):
+            lines.append("  ℹ️  robots.txt not found — nothing restricts the crawlers (not penalized in rubric v3)")
+        elif result.score_version >= 3:
+            lines.append(
+                f"  ❌ robots.txt could not be read (HTTP {result.robots.status_code or 'no response'}) — "
+                "crawlers treat this as a full block"
+            )
+        else:
+            lines.append("  ❌ robots.txt not found")
     else:
         lines.append("  ✅ robots.txt found")
         for bot in result.robots.bots_allowed:
@@ -276,7 +305,7 @@ def format_audit_text(result: AuditResult) -> str:
         llms_label += " (Other AI agents · not used by Google Search)"
     lines.append(_section_header(llms_label))
     if not result.llms.found:
-        lines.append("  ❌ llms.txt not found — essential for AI indexing!")
+        lines.append("  ❌ llms.txt not found — optional guide for compatible tools")
     else:
         lines.append(f"  ✅ llms.txt found (~{result.llms.word_count} words)")
         if result.llms.has_h1:
@@ -298,7 +327,7 @@ def format_audit_text(result: AuditResult) -> str:
             lines.append(f"  ✅ Schema {t} ✓")
         if not result.schema.has_website:
             lines.append("  ❌ WebSite schema missing")
-        if not result.schema.has_faq:
+        if not result.schema.has_faq and (result.score_version < 4 or result.schema.has_visible_faq):
             lines.append("  ⚠️  FAQPage schema missing")
 
     # Meta
@@ -398,9 +427,9 @@ def format_audit_text(result: AuditResult) -> str:
         else:
             lines.append("  ⚠️  About page not detected")
         if be.has_contact_info:
-            lines.append("  ✅ Contact information present")
+            lines.append("  ✅ Contact details in structured data")
         else:
-            lines.append("  ⚠️  Contact information missing")
+            lines.append("  ⚠️  No contact details in structured data (a visible email or phone number is not read)")
         if be.faq_depth > 0:
             lines.append(f"  ✅ {be.faq_depth} FAQs found")
         if be.has_recent_articles:
@@ -411,7 +440,7 @@ def format_audit_text(result: AuditResult) -> str:
         lines.append("")
         lines.append(_section_header("9. CDN AI CRAWLER ACCESS"))
         if result.cdn_check.any_blocked:
-            lines.append("  ❌ AI crawlers blocked by CDN/WAF")
+            lines.append(f"  ❌ AI crawlers blocked by CDN/WAF (pattern: {result.cdn_check.block_pattern})")
             for bot_entry in result.cdn_check.bot_results:
                 icon = "✅" if not bot_entry["blocked"] and not bot_entry["challenge_detected"] else "❌"
                 lines.append(f"  {icon} {bot_entry['bot']}: HTTP {bot_entry['status']}")
@@ -587,6 +616,16 @@ def format_audit_text(result: AuditResult) -> str:
         for check in result.google_ai.checks:
             icon = status_icons.get(check.status, "?")
             lines.append(f"  {icon} {check.id}: {check.evidence} ({check.points}/{check.max_points})")
+        prefs = result.google_ai.ai_preferences
+        if prefs.detected:
+            state = [f"legacy: {'/'.join(prefs.legacy_directives)}"] if prefs.legacy_directives else []
+            state += [
+                f"{k}: {v}" for k, v in (("ai-training", prefs.ai_training), ("ai-grounding", prefs.ai_grounding)) if v
+            ]
+            if prefs.robots_txt_ai_training:
+                state.append(f"robots.txt {AI_TRAINING_ROBOTS_GROUP}: {prefs.robots_txt_ai_training}")
+            lines.append(f"  ℹ Bing AI preferences (advisory, not scored): {'; '.join(state)}")
+            # The notes are in the recommendations (low priority): not repeated here
 
     # Score
     lines.append("")
@@ -601,9 +640,17 @@ def format_audit_text(result: AuditResult) -> str:
         "excellent": "🏆 EXCELLENT — Site is well optimized for AI search engines!",
         "good": "✅ GOOD — Core optimizations in place, fine-tune content and schema",
         "foundation": "⚠️  FOUNDATION — Core elements missing, implement priority fixes",
-        "critical": "❌ CRITICAL — Site is not visible to AI search engines",
+        "critical": "❌ CRITICAL — Core signals for AI search are missing",
     }
     lines.append(f"\n  {band_labels.get(result.band, result.band)}")
+    gate = getattr(result, "access_gate", None)
+    if gate is not None and gate.status == "blocked":
+        capped = f"; score capped at {result.score} (was {gate.score_before_cap})" if gate.score_before_cap else ""
+        lines.append(f"\n  ⛔ ACCESS GATE: BLOCKED{capped}")
+        lines.extend(f"     - {reason}" for reason in gate.reasons)
+    elif gate is not None and gate.status == "warn":
+        lines.append("\n  ⚠️  ACCESS GATE: warnings")
+        lines.extend(f"     - {warning}" for warning in gate.warnings)
     # Fix #442: generazione dinamica delle bande da SCORE_BANDS (non hardcoded)
     _band_order = ["critical", "foundation", "good", "excellent"]
     _band_parts = [f"{SCORE_BANDS[b][0]}–{SCORE_BANDS[b][1]} = {b}" for b in _band_order if b in SCORE_BANDS]

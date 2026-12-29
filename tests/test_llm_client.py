@@ -188,7 +188,7 @@ class TestQueryLLM:
         resp = llm_client.query_llm("test", provider="groq", api_key="fake_key")
         assert resp.error is not None
         assert "groq not installed" in resp.error
-        assert "[dev]" in resp.error, "Groq ImportError message should reference geo-optimizer-skill[dev]"
+        assert "[llm]" in resp.error, "Groq ImportError message should reference geo-optimizer-skill[llm]"
 
     def test_query_llm_openai_success_with_system(self, _mock_env, monkeypatch) -> None:
         """OpenAI success con system param (linee 90-107, 120-135, 124)."""
@@ -329,6 +329,18 @@ class TestQueryMinimax:
         assert captured["url"] == "https://api.minimaxi.com/v1/chat/completions"
         assert captured["json"]["model"] == "MiniMax-M2.7"
         assert "thinking" not in captured["json"]
+
+    @pytest.mark.parametrize("base_url", ["http://api.minimax.io/v1", "api.minimax.io/v1", "ftp://example.net"])
+    def test_query_llm_minimax_refuses_a_base_url_that_is_not_https(self, _mock_env, monkeypatch, base_url) -> None:
+        """The bearer key must never be sent over plain http: refuse before any request is made."""
+        called: list = []
+        monkeypatch.setenv("MINIMAX_API_BASE_URL", base_url)
+        monkeypatch.setattr("requests.post", lambda *a, **k: called.append(1))
+
+        resp = llm_client.query_llm("test", provider="minimax", api_key="fake_key")
+
+        assert resp.error == "MINIMAX_API_BASE_URL must use https://"
+        assert resp.provider == "minimax" and not called
 
     def test_query_llm_minimax_anthropic_format(self, _mock_env, monkeypatch) -> None:
         """Build and parse the supported messages wire format."""
@@ -616,3 +628,27 @@ class TestQueryDeepseek:
 
         assert resp.error is not None
         assert resp.provider == "deepseek"
+
+    def test_query_llm_perplexity_sends_attribution_header(self, _mock_env, monkeypatch) -> None:
+        captured: dict = {}
+
+        def _fake_post(url, headers, json, timeout):
+            captured["url"] = url
+            captured["headers"] = headers
+            resp = Mock()
+            resp.raise_for_status = Mock()
+            resp.json = Mock(return_value={"choices": [{"message": {"content": "ok"}}], "usage": {}})
+            return resp
+
+        monkeypatch.setattr("requests.post", _fake_post)
+        resp = llm_client.query_llm("test", provider="perplexity", api_key="fake_key")
+
+        assert resp.error is None
+        assert captured["url"] == "https://api.perplexity.ai/chat/completions"
+        assert captured["headers"]["X-Pplx-Integration"] == "geo-optimizer-skill"
+
+        monkeypatch.setenv("GEO_LLM_DISABLE_ATTRIBUTION", "1")
+        captured.clear()
+        resp = llm_client.query_llm("test", provider="perplexity", api_key="fake_key")
+        assert resp.error is None
+        assert "X-Pplx-Integration" not in captured["headers"]

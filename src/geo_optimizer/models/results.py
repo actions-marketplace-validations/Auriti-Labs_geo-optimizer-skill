@@ -45,6 +45,13 @@ class RobotsResult:
     # True if citation bots are explicitly allowed (not just via wildcard — #111)
     citation_bots_explicit: bool = False
     sitemaps: list[str] = field(default_factory=list)
+    # HTTP status of the robots.txt fetch (0 = no response: timeout, DNS or TLS failure). Rubric v3
+    # needs it: a 4xx means "no robots.txt" (crawlers may fetch everything, RFC 9309), a 5xx, a 429
+    # or no response means the rules could not be read (crawlers assume a full block).
+    status_code: int = 0
+    # robots.txt group "__usage_ai-training": "" when absent (allow is the default), else "allow", "partial" or
+    # "disallow". Informational only: not part of any score.
+    ai_training_group: str = ""
 
 
 # ─── llms.txt ────────────────────────────────────────────────────────────────
@@ -125,6 +132,9 @@ class SchemaResult:
     schema_missing_fields: dict = field(default_factory=dict)
     incomplete_schema_types: list = field(default_factory=list)
     visible_match: bool = False
+    visible_match_strict: bool = False  # rubric v5: every checkable schema, FAQ question and product price is visible
+    # v4: the page itself shows question-and-answer content (not only FAQPage markup)
+    has_visible_faq: bool = False
 
 
 # ─── Meta tags ───────────────────────────────────────────────────────────────
@@ -138,6 +148,7 @@ class MetaResult:
     has_og_title: bool = False
     has_og_description: bool = False
     has_og_image: bool = False
+    og_type: str = ""  # content of og:type, lower-cased (v4 page-type signal)
     title_text: str = ""
     description_text: str = ""
     description_length: int = 0
@@ -290,6 +301,10 @@ class CdnAiCrawlerResult:
     # bot_results: [{"bot": "GPTBot", "status": 200, "content_length": 12345,
     #                "blocked": False, "challenge_detected": False}]
     any_blocked: bool = False
+    # Site-level pattern over the 4 AI user agents: "none" (all pass), "targeted"
+    # (some blocked, some pass: likely a rule aimed at specific bots), "blanket"
+    # (all 4 blocked: likely a default bot-protection mode). "" when not checked.
+    block_pattern: str = ""
     cdn_detected: str = ""  # "cloudflare", "akamai", "aws", "" if none
     cdn_headers: dict[str, str] = field(default_factory=dict)
     error: str = ""  # fix #304: error message (unsafe URL, timeout, etc.)
@@ -349,7 +364,7 @@ class WebMcpResult:
     checked: bool = False
 
     # WebMCP detection
-    has_register_tool: bool = False  # navigator.modelContext.registerTool()
+    has_register_tool: bool = False  # registerTool() on window.toolManager / modelContext
     has_tool_attributes: bool = False  # HTML attributes toolname/tooldescription
     tool_count: int = 0  # number of declared tools
     has_webmcp_declaration: bool = False  # webmcp block in /ai/summary.json (#535) — the
@@ -457,9 +472,19 @@ class NegativeSignalsResult:
     # 3. Thin content
     is_thin_content: bool = False  # < 300 words with complex H1
 
-    # 4. Broken/empty internal links
-    broken_links_count: int = 0
-    has_broken_links: bool = False
+    # 4a. Empty/placeholder links — href="", "#", "javascript:void(0)".
+    # Zero HTTP requests: this says nothing about whether link targets resolve.
+    empty_links_count: int = 0
+    has_empty_links: bool = False
+
+    # 4b. Broken internal links — opt-in (``geo audit --check-links``), emits HTTP
+    # requests. ``None`` means "not verified", which is different from zero: only a
+    # run with the flag can report an integer here.
+    broken_links_count: int | None = None
+    has_broken_links: bool | None = None
+    broken_link_samples: list[str] = field(default_factory=list)
+    links_checked_count: int = 0  # internal links actually fetched
+    links_check_truncated: bool = False  # cap reached: more internal links were left unchecked
 
     # 5. Keyword stuffing
     has_keyword_stuffing: bool = False
@@ -625,6 +650,7 @@ class BotStats:
     unique_pages: int = 0
     first_seen: str = ""
     last_seen: str = ""
+    kind: str = ""  # "user_triggered_agent" for AGENT_FETCHERS (e.g. Google-Agent); empty for the other bots
 
 
 @dataclass
@@ -634,6 +660,35 @@ class CrawledPage:
     path: str = ""
     total_visits: int = 0
     bots: list[str] = field(default_factory=list)
+
+
+@dataclass
+class BotVerification:
+    """What the published address ranges say about the visits that claimed one bot name."""
+
+    bot: str
+    hits: int = 0
+    verified: int = 0  # source address inside a range the vendor publishes for this bot
+    outside_ranges: int = 0  # claims the bot, source address outside every published range (spoofed, or not yet listed)
+    no_address: int = 0  # the log line carries no usable address
+    ranges_available: bool = False  # False: the vendor publishes no machine-readable ranges, nothing can be said
+
+
+@dataclass
+class IpVerification:
+    """Verification of crawler visits against the address ranges the vendors publish. Not a signature check."""
+
+    sources: list[dict] = field(default_factory=list)  # {"file"/"url", "bots", "creation_time", "prefixes"}
+    bots: list[BotVerification] = field(default_factory=list)
+    verified: int = 0
+    outside_ranges: int = 0
+    unverifiable: int = 0  # hits of bots with no published ranges, or without an address
+    note: str = (
+        "Checks the source address of each visit against the ranges the vendor publishes. Outside the ranges means a "
+        "spoofed name or an address the vendor has not listed (compare the publication dates above with your log "
+        "period). It does not check HTTP message signatures (RFC 9421), which standard access logs do not record, and "
+        "it cannot speak for a bot whose vendor publishes no ranges."
+    )
 
 
 @dataclass
@@ -648,6 +703,7 @@ class LogAnalysisResult:
     date_range_end: str = ""
     bots: list[BotStats] = field(default_factory=list)
     top_pages: list[CrawledPage] = field(default_factory=list)
+    verification: IpVerification | None = None  # only when address ranges were given
 
 
 # ─── Multi-Platform Citation Profile (v4.7) ─────────────────────────────────
@@ -825,7 +881,14 @@ class CitationCheckEntry:
     mention_runs: int = 0  # of `runs`, how many answers mentioned the brand
     citation_runs: int = 0  # of `runs`, how many answers cited the domain
     brand_mentioned: bool = False  # brand mentioned in at least one run
-    domain_cited: bool = False  # domain cited in at least one run
+    # Verified citation: the domain is among the sources the engine itself returned
+    # (provider citations list, or an AI Overview source). Alias of
+    # provider_source_cited / ai_overview_source_cited, whichever the platform reports.
+    domain_cited: bool = False
+    provider_source_cited: bool = False  # LLM path: domain in the provider's structured citations
+    url_mentioned: bool = False  # LLM path: a URL of the domain is written in the answer text (not a source)
+    organic_result_present: bool = False  # SERP path: domain among the organic results
+    ai_overview_source_cited: bool = False  # SERP path: domain among the AI Overview sources
     cited_sources: list[str] = field(default_factory=list)  # union of source URLs across runs
     snippet: str = ""
     error: str | None = None
@@ -844,12 +907,25 @@ class CitationCheckResult:
     runs_per_query: int = 1  # how many times each query was asked
     total_answers: int = 0  # queries_run x runs_per_query, minus failed calls
     brand_mention_rate: float = 0.0  # 0-1, share of answers mentioning the brand
-    domain_citation_rate: float = 0.0  # 0-1, share of answers citing the domain as a source
+    domain_citation_rate: float = 0.0  # 0-1, share of answers citing the domain as a verified source
+    url_mention_rate: float = 0.0  # 0-1, share of answers writing a URL of the domain in the text (LLM path)
+    organic_presence_rate: float = 0.0  # 0-1, share of queries with the domain in organic results (SERP path)
+    # Whether the run could observe the sources of each answer:
+    #   observed      -> LLM path with at least one valid answer; the two fields below are measured
+    #   not_supported -> SERP path (or no check run): sources per answer are not observed
+    #   error         -> LLM path where every call failed: nothing was measured
+    source_observation_status: str = "not_supported"
+    # LLM path: answers that returned no source at all, and their share of the valid answers (failed
+    # calls are not counted), so a reader can tell "not cited" from "the engine cited nobody".
+    # None when source_observation_status is not "observed": not measured, never a zero.
+    answers_without_sources: int | None = None
+    no_citation_answer_rate: float | None = None
     brand_mention_rate_ci: tuple[float, float] = (0.0, 0.0)  # 95% Wilson interval
     domain_citation_rate_ci: tuple[float, float] = (0.0, 0.0)  # 95% Wilson interval
     stable: bool = False  # True when the CI does not straddle a verdict boundary (needs runs > 1)
     top_cited_domains: list[tuple[str, int]] = field(default_factory=list)  # (domain, count), own domain excluded
-    verdict: str = ""  # strong | cited | mentioned_only | invisible
+    verdict: str = ""  # strong | cited | mentioned_only | invisible | not_measurable
+    surface: str = "api"  # answers come from a provider API, which can differ from the chat interface people use
 
 
 # ─── Prompt Library (v4.7) ───────────────────────────────────────────────────
@@ -1006,6 +1082,22 @@ class ReadinessCheck:
 
 
 @dataclass
+class AiPreferencesAdvisory:
+    """Bing AI preferences and legacy noarchive/nocache. Informational only: never scored, not a ReadinessCheck."""
+
+    legacy_directives: list[str] = field(default_factory=list)  # subset of ["noarchive", "nocache"], sorted
+    ai_training: str = ""  # most restrictive page-level value found: "", "allow" or "disallow"
+    ai_grounding: str = ""  # "", "allow", "disallow" or "disallowextended"
+    robots_txt_ai_training: str = ""  # robots.txt group __usage_ai-training: "", "allow", "partial" or "disallow"
+    sources: dict[str, list[str]] = field(default_factory=dict)  # item -> where it was read, e.g. "meta bingbot"
+    notes: list[str] = field(default_factory=list)  # neutral, human-readable; empty when there is nothing to say
+
+    @property
+    def detected(self) -> bool:
+        return bool(self.legacy_directives or self.ai_training or self.ai_grounding or self.robots_txt_ai_training)
+
+
+@dataclass
 class GoogleAiReadinessResult:
     """Conformità ai requisiti Google per AI Overviews / AI Mode (rubric v2)."""
 
@@ -1013,10 +1105,22 @@ class GoogleAiReadinessResult:
     points: int = 0
     max_points: int = 0
     final_url: str = ""
+    redirect_hops: int = 0  # redirects followed before the audited page; advisory only, never scored
     checks: list[ReadinessCheck] = field(default_factory=list)
+    ai_preferences: AiPreferencesAdvisory = field(default_factory=AiPreferencesAdvisory)  # advisory only, never scored
 
 
 # ─── Full audit ──────────────────────────────────────────────────────────────
+
+
+@dataclass
+class AccessGate:
+    """Whether AI crawlers can read the page at all (rubric v6). ``not_evaluated`` for earlier rubrics."""
+
+    status: str = "not_evaluated"  # not_evaluated | pass | warn | blocked
+    reasons: list[str] = field(default_factory=list)  # why it is blocked
+    warnings: list[str] = field(default_factory=list)  # restrictions that do not block every crawler
+    score_before_cap: int | None = None  # set only when the cap lowered the score
 
 
 @dataclass
@@ -1047,6 +1151,9 @@ class AuditResult:
     error: str | None = None
     # v4.2: CDN AI Crawler check (#225)
     cdn_check: CdnAiCrawlerResult = field(default_factory=CdnAiCrawlerResult)
+    # One entry per blocked bot, merging robots.txt and the HTTP check:
+    # [{"bot": "GPTBot", "mechanism": "robots_txt" | "http" | "both"}]
+    bot_blocks: list[dict[str, str]] = field(default_factory=list)
     # v4.2: JS Rendering check (#226)
     js_rendering: JsRenderingResult = field(default_factory=JsRenderingResult)
     # v4.3: Brand & Entity signals
@@ -1084,6 +1191,7 @@ class AuditResult:
     # v4.19: Google AI readiness + rubric versionata
     google_ai: GoogleAiReadinessResult = field(default_factory=GoogleAiReadinessResult)
     score_version: int = 1
+    access_gate: AccessGate = field(default_factory=AccessGate)  # rubric v6; "not_evaluated" before
     score_max: dict[str, int] = field(default_factory=dict)
     # Same strings as ``recommendations``, grouped by the category that produced them.
     # Keys are the ``score_breakdown`` categories of the active rubric plus the non-scored
@@ -1511,3 +1619,124 @@ class PerceptionSnapshot:
     trust_grade: str | None = None
     citability_grade: str | None = None
     disclaimer: str = "Simulated AI perception based on deterministic analysis. Not a real AI system output."
+
+
+@dataclass
+class AlignItem:
+    """Alignment of one prompt with the page."""
+
+    prompt: str
+    score: float = 0.0  # 0.0 to 1.0: share of the prompt's terms found in the best surface, weighted by surface
+    status: str = "uncovered"  # covered | partial | uncovered
+    surface: str = ""  # title | h1 | meta_description | heading | passage; "" when nothing matched
+    matched_terms: list[str] = field(default_factory=list)
+    missing_terms: list[str] = field(default_factory=list)
+    best_text: str = ""  # the heading or passage that matched best, truncated
+
+
+@dataclass
+class AlignResult:
+    """Deterministic prompt-to-content alignment of one page. A lexical measure, not what an AI system answers."""
+
+    url: str = ""
+    error: str | None = None
+    prompts: int = 0
+    covered: int = 0
+    partial: int = 0
+    uncovered: int = 0
+    mean_score: float = 0.0
+    items: list[AlignItem] = field(default_factory=list)
+    skipped_prompts: int = 0  # empty, too long, duplicate or over the cap
+    disclaimer: str = (
+        "Lexical match between your prompts and the page text (term coverage by surface). "
+        "It is not what any AI system would answer, and it uses no language model. English plurals are matched; "
+        "other languages match on exact words; text inside images, scripts and navigation is not read."
+    )
+
+
+@dataclass
+class LintFinding:
+    """One sentence worth a second look."""
+
+    rule: str  # unsourced_statistic | unsupported_authority | duplicate_block | keyword_list | caveat_omitted
+    family: str  # authority_laundering | relevance_flooding | caveat_omission
+    excerpt: str = ""
+    why: str = ""
+
+
+@dataclass
+class LintResult:
+    """Epistemic lint of one page: heuristics, with false positives. A finding is a question, not a verdict."""
+
+    url: str = ""
+    error: str | None = None
+    blocks_checked: int = 0
+    findings: list[LintFinding] = field(default_factory=list)
+    counts: dict[str, int] = field(default_factory=dict)  # per rule, before the cap on listed findings
+    truncated: bool = False
+    disclaimer: str = (
+        "Pattern checks on the page text (English and Italian), not a fact-check. A statistic, a badge or an absolute "
+        "promise may be fine when the evidence sits elsewhere on the page or behind a link this check does not follow."
+    )
+
+
+@dataclass
+class FanoutFamily:
+    """One family of sub-intents and how well the page covers it."""
+
+    family: str
+    status: str = "uncovered"  # covered | partial | uncovered, from the mean score of the family's queries
+    mean_score: float = 0.0
+    items: list[AlignItem] = field(default_factory=list)
+
+
+@dataclass
+class FanoutResult:
+    """Sub-intent coverage of one page for one seed topic. Fixed templates, lexical match; not what an engine issues."""
+
+    url: str = ""
+    error: str | None = None
+    seed: str = ""
+    families: list[FanoutFamily] = field(default_factory=list)
+    covered: int = 0
+    partial: int = 0
+    uncovered: int = 0
+    disclaimer: str = (
+        "The sub-intents are a fixed checklist of common commercial follow-ups, not the searches any engine really "
+        "issues, and coverage is a lexical match on the page text. Use it to find gaps, not to predict answers."
+    )
+
+
+# ─── geo fidelity ────────────────────────────────────────────────────────────
+
+
+@dataclass
+class FidelityClaim:
+    """One sentence of an AI answer and the cited page that carries most of its words."""
+
+    claim: str
+    status: str = "unsupported"  # supported | partial | unsupported (lexical, see FidelityResult.disclaimer)
+    score: float = 0.0  # 0.0 to 1.0, as in AlignItem
+    best_source: str = ""  # URL of the page with the best match, "" when nothing matched
+    missing_terms: list[str] = field(default_factory=list)  # claim terms found on none of the cited pages
+    missing_numbers: list[str] = field(default_factory=list)  # figures of the claim absent from the best page
+
+
+@dataclass
+class FidelityResult:
+    """Lexical check of an AI answer against the pages it cites. It does not establish that a claim is true."""
+
+    error: str | None = None
+    sources: list[str] = field(default_factory=list)  # pages that were read
+    unreachable_sources: list[str] = field(default_factory=list)
+    claims: list[FidelityClaim] = field(default_factory=list)
+    supported: int = 0
+    partial: int = 0
+    unsupported: int = 0
+    support_rate: float = 0.0  # supported / claims
+    skipped_sentences: int = 0  # too short, or over the cap
+    disclaimer: str = (
+        "Lexical check: the share of each sentence's words (and figures) found on the pages the answer cites. "
+        "It uses no language model and does not decide whether a claim is true or whether a page endorses it. "
+        "A sentence can share every word with a page and still contradict it; a paraphrase can share few."
+    )

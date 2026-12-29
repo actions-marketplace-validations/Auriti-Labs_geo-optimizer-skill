@@ -264,6 +264,98 @@ class TestCdnAiCrawlerCheck:
         assert result.checked is True
         assert result.any_blocked is True
 
+    @staticmethod
+    def _session(browser_text: str, bot_text: str, bot_status: int = 200):
+        session = MagicMock()
+
+        def side_effect(url, **kwargs):
+            ua = kwargs.get("headers", {}).get("User-Agent", "")
+            resp = MagicMock()
+            resp.headers = {}
+            if "Mozilla/5.0 (Windows" in ua:
+                resp.status_code, resp.text = 200, browser_text
+            else:
+                resp.status_code, resp.text = bot_status, bot_text
+            return resp
+
+        session.get.side_effect = side_effect
+        return session
+
+    @patch("geo_optimizer.utils.validators.resolve_and_validate_url", return_value=(True, None, ["93.184.216.34"]))
+    @patch("geo_optimizer.utils.http.create_session_with_retry")
+    def test_a_full_page_that_contains_challenge_words_is_not_a_challenge(self, mock_session_factory, mock_validate):
+        """Measured on en.wikipedia.org: every AI user agent got HTTP 200 and the same 490 KB as the browser, and the
+        words 'blocked' and 'forbidden' sit in ordinary markup. That is the page, not a challenge."""
+        page = "<html><script>var cfg = {'blocked': false, 'forbidden': []};</script>" + "x" * 8000 + "</html>"
+        mock_session_factory.return_value = self._session(page, page)
+
+        result = audit_cdn_ai_crawler("https://example.com")
+
+        assert result.checked is True
+        assert all(b["challenge_detected"] is False for b in result.bot_results)
+        assert result.any_blocked is False and result.block_pattern == "none"
+
+    @patch("geo_optimizer.utils.validators.resolve_and_validate_url", return_value=(True, None, ["93.184.216.34"]))
+    @patch("geo_optimizer.utils.http.create_session_with_retry")
+    def test_a_small_challenge_page_in_place_of_the_page_is_still_a_challenge(
+        self, mock_session_factory, mock_validate
+    ):
+        challenge = "<html>Just a moment... Checking your browser before accessing the site.</html>"
+        mock_session_factory.return_value = self._session("x" * 8000, challenge)
+
+        result = audit_cdn_ai_crawler("https://example.com")
+
+        assert all(b["challenge_detected"] is True for b in result.bot_results)
+        assert result.block_pattern == "blanket"
+
+    @patch("geo_optimizer.utils.validators.resolve_and_validate_url", return_value=(True, None, ["93.184.216.34"]))
+    @patch("geo_optimizer.utils.http.create_session_with_retry")
+    def test_the_captcha_word_in_a_full_page_is_the_wikipedia_case(self, mock_session_factory, mock_validate):
+        """Measured: the only indicator in en.wikipedia.org's first 5000 characters is 'captcha'."""
+        page = "<html><script>mw.config.set({'wgCaptcha': 'captcha'});</script>" + "x" * 8000 + "</html>"
+        mock_session_factory.return_value = self._session(page, page)
+
+        result = audit_cdn_ai_crawler("https://example.com")
+
+        assert result.block_pattern == "none" and all(b["challenge_detected"] is False for b in result.bot_results)
+
+    @patch("geo_optimizer.utils.validators.resolve_and_validate_url", return_value=(True, None, ["93.184.216.34"]))
+    @patch("geo_optimizer.utils.http.create_session_with_retry")
+    def test_challenge_specific_phrases_count_whatever_the_size(self, mock_session_factory, mock_validate):
+        """A WAF that serves its challenge to everyone, browser included, with HTTP 200 and a body of similar size.
+        Found by an independent review: size alone cannot tell this from the real page."""
+        cases = {
+            "same challenge for browser and bots": ("<html>Just a moment... " + "x" * 6000, None),
+            "challenge 83% of the real page": ("x" * 3000, "<html>Checking your browser " + "y" * 2450),
+            "challenge 147% of the real page": ("x" * 3000, "<html>cf-browser-verification " + "y" * 4350),
+            "challenge in place of an SPA shell": ("x" * 1200, "<html>challenge-platform " + "y" * 880),
+        }
+        for label, (browser, bot) in cases.items():
+            mock_session_factory.return_value = self._session(browser, bot or browser)
+            result = audit_cdn_ai_crawler("https://example.com")
+            assert result.block_pattern == "blanket", label
+            assert all(b["challenge_detected"] is True for b in result.bot_results), label
+
+    @patch("geo_optimizer.utils.validators.resolve_and_validate_url", return_value=(True, None, ["93.184.216.34"]))
+    @patch("geo_optimizer.utils.http.create_session_with_retry")
+    def test_challenge_words_with_an_error_status_stay_a_block(self, mock_session_factory, mock_validate):
+        page = "<html>Access denied. Forbidden. " + "x" * 8000 + "</html>"
+        mock_session_factory.return_value = self._session("x" * 8040, page, bot_status=403)
+
+        result = audit_cdn_ai_crawler("https://example.com")
+
+        assert all(b["blocked"] is True and b["challenge_detected"] is True for b in result.bot_results)
+
+    def test_the_delivery_rule(self):
+        from geo_optimizer.core.audit_cdn import _delivers_the_page
+
+        assert _delivers_the_page(200, 1000, 200, 1000)
+        assert _delivers_the_page(200, 700, 200, 1000) and _delivers_the_page(200, 1500, 200, 1000)
+        assert not _delivers_the_page(200, 699, 200, 1000) and not _delivers_the_page(200, 1501, 200, 1000)
+        assert not _delivers_the_page(403, 1000, 200, 1000)  # an error status is never a delivery
+        assert not _delivers_the_page(200, 1000, 403, 1000)  # no baseline: the browser was refused too
+        assert not _delivers_the_page(200, 1000, 200, 0)
+
     @patch("geo_optimizer.utils.validators.resolve_and_validate_url", return_value=(True, None, ["93.184.216.34"]))
     @patch("geo_optimizer.utils.http.create_session_with_retry")
     def test_cdn_headers_detected(self, mock_session_factory, mock_validate):
@@ -280,3 +372,48 @@ class TestCdnAiCrawlerCheck:
 
         assert result.checked is True
         assert "x-vercel-id" in result.cdn_headers
+
+    @patch("geo_optimizer.utils.validators.resolve_and_validate_url", return_value=(True, None, ["93.184.216.34"]))
+    @patch("geo_optimizer.utils.http.create_session_with_retry")
+    def test_oversized_body_stops_streaming_at_the_cap(self, mock_session_factory, mock_validate):
+        """The body is streamed and reading stops just past 5 MB instead of downloading it whole."""
+        chunks_read = 0
+
+        def endless_body(chunk_size):
+            nonlocal chunks_read
+            while True:
+                chunks_read += 1
+                yield b"x" * chunk_size
+
+        mock_session = MagicMock()
+        mock_response = MagicMock()
+        mock_response.status_code = 200
+        mock_response.iter_content.side_effect = endless_body
+        mock_session.get.return_value = mock_response
+        mock_session_factory.return_value = mock_session
+
+        result = audit_cdn_ai_crawler("https://example.com")
+
+        assert result.error == "Response too large for CDN check"
+        assert result.checked is False
+        assert mock_session.get.call_args.kwargs["stream"] is True
+        assert mock_session.get.call_count == 1  # no bot request after the oversized baseline
+        chunk_size = mock_response.iter_content.call_args.kwargs["chunk_size"]
+        assert chunks_read == 5 * 1024 * 1024 // chunk_size + 1
+        mock_response.close.assert_called_once()
+
+    @patch("geo_optimizer.utils.validators.resolve_and_validate_url", return_value=(True, None, ["93.184.216.34"]))
+    @patch("geo_optimizer.utils.http.create_session_with_retry")
+    def test_body_error_mid_stream_closes_the_response(self, mock_session_factory, mock_validate):
+        """A read error while streaming closes the response before the check gives up."""
+        mock_session = MagicMock()
+        mock_response = MagicMock()
+        mock_response.status_code = 200
+        mock_response.iter_content.side_effect = TimeoutError("read timed out")
+        mock_session.get.return_value = mock_response
+        mock_session_factory.return_value = mock_session
+
+        result = audit_cdn_ai_crawler("https://example.com")
+
+        assert result.checked is False
+        mock_response.close.assert_called_once()

@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import hashlib
+import hmac
 import logging
 import mimetypes
 import os
@@ -32,6 +33,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 from geo_optimizer import __version__
@@ -40,13 +42,14 @@ from geo_optimizer.core.llms_generator import (
     fetch_sitemap,
     generate_llms_txt,
 )
+from geo_optimizer.core.registry import server_plugins_enabled
 from geo_optimizer.core.telemetry import (
     _telemetry,
     geo_audit_run,
     geo_badge_generated,
     geo_score_improved,
 )
-from geo_optimizer.models.config import CATEGORY_MAX
+from geo_optimizer.models.config import CATEGORY_MAX, JSON_SCHEMA_VERSION
 from geo_optimizer.models.results import SitemapUrl
 
 logger = logging.getLogger(__name__)
@@ -73,41 +76,78 @@ _MAX_LOG_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB for /api/logs/analyze
 _LOG_UPLOAD_PATH = "/api/logs/analyze"
 
 
-class BodySizeLimitMiddleware(BaseHTTPMiddleware):
-    """Rejects POST requests with body larger than _MAX_BODY_BYTES (fix #102).
+class _BodyTooLarge(Exception):
+    """Raised from the wrapped ``receive`` when a request body passes its limit."""
+
+
+class BodySizeLimitMiddleware:
+    """Rejects POST requests with a body larger than _MAX_BODY_BYTES (fix #102).
 
     Exception: /api/logs/analyze allows up to _MAX_LOG_UPLOAD_BYTES (10 MB).
+
+    A declared Content-Length is checked up front. A body without one (chunked)
+    is counted chunk by chunk as the application reads it and aborted at the
+    limit, so memory never grows with the size of the upload (fix #806). It is
+    a plain ASGI middleware because ``BaseHTTPMiddleware`` can only read a
+    whole body at once.
     """
 
-    async def dispatch(self, request: Request, call_next):
-        if request.method == "POST":
-            limit = _MAX_LOG_UPLOAD_BYTES if request.url.path == _LOG_UPLOAD_PATH else _MAX_BODY_BYTES
-            content_length = request.headers.get("content-length")
-            if content_length is not None:
-                try:
-                    length_bytes = int(content_length)
-                except (ValueError, TypeError):
-                    return JSONResponse(
-                        status_code=400,
-                        content={"detail": "Invalid Content-Length header."},
-                    )
-                if length_bytes > limit:
-                    return JSONResponse(
-                        status_code=413,
-                        content={"detail": f"Body too large. Limit: {limit} bytes."},
-                    )
-            else:
-                # Fix #411: enforce size limit on chunked/streaming bodies without Content-Length
-                try:
-                    body = await request.body()
-                    if len(body) > limit:
-                        return JSONResponse(
-                            status_code=413,
-                            content={"detail": f"Body too large. Limit: {limit} bytes."},
-                        )
-                except Exception:
-                    return JSONResponse(status_code=400, content={"detail": "Failed to read request body."})
-        return await call_next(request)
+    def __init__(self, app) -> None:
+        self.app = app
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http" or scope["method"] != "POST":
+            await self.app(scope, receive, send)
+            return
+
+        limit = _MAX_LOG_UPLOAD_BYTES if scope["path"] == _LOG_UPLOAD_PATH else _MAX_BODY_BYTES
+        too_large = JSONResponse(status_code=413, content={"detail": f"Body too large. Limit: {limit} bytes."})
+
+        declared = dict(scope["headers"]).get(b"content-length")
+        if declared is not None:
+            try:
+                length_bytes = int(declared)
+            except ValueError:
+                bad_header = JSONResponse(status_code=400, content={"detail": "Invalid Content-Length header."})
+                await bad_header(scope, receive, send)
+                return
+            if length_bytes > limit:
+                await too_large(scope, receive, send)
+                return
+
+        received = 0
+        exceeded = False
+        response_started = False
+
+        async def counting_receive():
+            nonlocal received, exceeded
+            message = await receive()
+            if message["type"] == "http.request":
+                received += len(message.get("body", b""))
+                if received > limit:
+                    exceeded = True
+                    raise _BodyTooLarge
+            return message
+
+        async def tracking_send(message) -> None:
+            nonlocal response_started
+            if exceeded:
+                # FastAPI turns any error raised while reading the body into its own 400:
+                # replace that answer with the 413, and drop the rest of it.
+                if not response_started:
+                    response_started = True
+                    await too_large(scope, receive, send)
+                return
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, counting_receive, tracking_send)
+        except _BodyTooLarge:
+            if response_started:
+                raise
+            await too_large(scope, receive, send)
 
 
 # ─── Middleware: Permanent trailing-slash redirects (SEO) ─────────────────────
@@ -206,6 +246,15 @@ app.add_middleware(
     allow_headers=["Content-Type", "Authorization"],
     max_age=3600,
 )
+
+# Optional Host allow-list (issue #808): StaticFiles builds its trailing-slash redirects from the
+# incoming Host header, so a forged Host ends up in the Location. When ALLOWED_HOSTS is set (comma
+# separated, e.g. "geoready.dev,www.geoready.dev") any other Host is answered with 400. Unset keeps
+# the old behaviour. Add the Host your health probes send (for example 127.0.0.1 or localhost).
+# Added last so it runs first, before the other middleware see the request.
+_ALLOWED_HOSTS = [h.strip().lower() for h in os.environ.get("ALLOWED_HOSTS", "").split(",") if h.strip()]
+if _ALLOWED_HOSTS:
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=_ALLOWED_HOSTS, www_redirect=False)
 
 # ─── Optional Bearer token authentication (fix #93) ──────────────────────────
 # If GEO_API_TOKEN is set, POST /api/audit requests require
@@ -349,13 +398,31 @@ _CACHE_TTL = 3600
 _MAX_CACHE_SIZE = 500
 
 
+# Report ids are cache keys, so they must not be computable from a URL: with a plain hash anyone who
+# knows a domain can fetch its cached report from /report/{id} (issue #807). The hash is keyed with a
+# secret. GEO_REPORT_ID_SECRET keeps ids stable across restarts and workers; without it a random
+# per-process key is used, which is enough because the cache lives in memory.
+_REPORT_ID_KEY: bytes = (os.environ.get("GEO_REPORT_ID_SECRET") or "").encode() or secrets.token_bytes(32)
+
+
 def _cache_key(url: str) -> str:
-    """Generate cache key from URL.
+    """Generate cache key (and report id) from URL.
 
     Fix #103: uses the first 32 hex characters (128 bits) instead of 16 (64 bits)
-    to drastically reduce collision risk.
+    to drastically reduce collision risk. Issue #807: keyed HMAC-SHA256, so the id
+    cannot be derived from the URL alone.
     """
-    return hashlib.sha256(url.lower().strip().encode()).hexdigest()[:32]
+    return hmac.new(_REPORT_ID_KEY, url.lower().strip().encode(), hashlib.sha256).hexdigest()[:32]
+
+
+def _badge_etag(url: str, score: int) -> str:
+    """ETag of a badge response.
+
+    /badge needs no token, so the ETag must never carry the report id: anyone could read it and open
+    /report/{id}. It is derived with a different HMAC context, so it cannot be turned into the id.
+    """
+    tag = hmac.new(_REPORT_ID_KEY, b"badge-etag|" + url.lower().strip().encode(), hashlib.sha256).hexdigest()[:32]
+    return f'"{tag}-{score}"'
 
 
 async def _get_cached(url: str) -> dict | None:
@@ -456,13 +523,19 @@ _DOCS_PAGES = {
     "index": "Documentation",
     "getting-started": "Getting Started",
     "geo-audit": "GEO Audit Script",
+    "geo-coherence": "GEO Coherence",
     "geo-fix": "geo fix Command",
+    "geo-logs": "GEO Logs",
     "llms-txt": "Generating llms.txt",
     "schema-injector": "Schema Injector",
     "mcp-server": "MCP Server",
     "ai-context": "Using as AI Context",
     "geo-methods": "The 11 GEO Methods",
     "geo-perception": "AI Perception Snapshot",
+    "geo-align": "Prompt Alignment",
+    "geo-lint": "Epistemic Lint",
+    "geo-fanout": "Sub-intent Fanout",
+    "geo-fidelity": "Citation Fidelity",
     "ai-bots-reference": "AI Bots Reference",
     "ci-cd": "CI/CD Integration",
     "scoring-rubric": "Scoring Rubric",
@@ -601,12 +674,13 @@ def _markdown_to_html(md: str) -> str:
 #     return html.replace("__NONCE_ATTR__", nonce_attr)
 
 # ─── Stats API esterna (AgencyPilot) ─────────────────────────────────────────
-# Audit counter persisted on an external SQLite DB via REST API
-_STATS_API_URL = os.environ.get("GEO_STATS_API_URL", "https://agencypilot.it/api/geo-stats")
+# Audit counter persisted on an external SQLite DB via REST API.
+# Off by default: without GEO_STATS_API_URL no request leaves for the stats service.
+_STATS_API_URL = os.environ.get("GEO_STATS_API_URL", "")
 _STATS_API_KEY = os.environ.get("GEO_STATS_API_KEY", "")
 
 # Fix #307/#349: anti-SSRF validation on GEO_STATS_API_URL at startup
-_STATS_API_URL_SAFE = True
+_STATS_API_URL_SAFE = bool(_STATS_API_URL)
 if _STATS_API_URL:
     from urllib.parse import urlparse as _urlparse_stats
 
@@ -1097,12 +1171,19 @@ async def citations_check(request: Request, body: CitationsCheckRequest):
         "queries_run": result.queries_run,
         "brand_mention_rate": result.brand_mention_rate,
         "domain_citation_rate": result.domain_citation_rate,
+        "url_mention_rate": result.url_mention_rate,
+        "organic_presence_rate": result.organic_presence_rate,
+        "source_observation_status": result.source_observation_status,
+        "answers_without_sources": result.answers_without_sources,
+        "no_citation_answer_rate": result.no_citation_answer_rate,
         "top_cited_domains": result.top_cited_domains,
         "entries": [
             {
                 "query": e.query,
                 "brand_mentioned": e.brand_mentioned,
                 "domain_cited": e.domain_cited,
+                "url_mentioned": e.url_mentioned,
+                "organic_result_present": e.organic_result_present,
                 "cited_sources": e.cited_sources[:3],
                 "snippet": e.snippet,
             }
@@ -1212,7 +1293,7 @@ async def audit_pdf(
             from geo_optimizer.core.audit import run_full_audit
 
             audit_result = await asyncio.wait_for(
-                asyncio.to_thread(run_full_audit, url),
+                asyncio.to_thread(run_full_audit, url, load_plugins=server_plugins_enabled()),
                 timeout=_AUDIT_TIMEOUT_S,
             )
             data = _audit_result_to_dict(audit_result)
@@ -1284,7 +1365,7 @@ async def badge(
             # Run in separate thread to avoid blocking the event loop
             # Bounded wait to avoid blocking the event loop (fix #82)
             result = await asyncio.wait_for(
-                asyncio.to_thread(run_full_audit, url),
+                asyncio.to_thread(run_full_audit, url, load_plugins=server_plugins_enabled()),
                 timeout=_AUDIT_TIMEOUT_S,
             )
             data = _audit_result_to_dict(result)
@@ -1324,7 +1405,7 @@ async def badge(
         media_type="image/svg+xml",
         headers={
             "Cache-Control": "public, max-age=3600",
-            "ETag": f'"{_cache_key(url)}-{score}"',
+            "ETag": _badge_etag(url, score),
         },
     )
 
@@ -1377,7 +1458,7 @@ async def badge_endpoint(
             from geo_optimizer.core.audit import run_full_audit
 
             result = await asyncio.wait_for(
-                asyncio.to_thread(run_full_audit, url),
+                asyncio.to_thread(run_full_audit, url, load_plugins=server_plugins_enabled()),
                 timeout=_AUDIT_TIMEOUT_S,
             )
             data = _audit_result_to_dict(result)
@@ -1464,7 +1545,7 @@ async def _run_audit(url: str) -> JSONResponse:
 
         # Run in a separate thread with a bounded wait to avoid blocking the event loop (fix #82)
         result = await asyncio.wait_for(
-            asyncio.to_thread(run_full_audit, url),
+            asyncio.to_thread(run_full_audit, url, load_plugins=server_plugins_enabled()),
             timeout=_AUDIT_TIMEOUT_S,
         )
     except asyncio.TimeoutError as exc:
@@ -1554,7 +1635,7 @@ def _audit_result_to_dict(result) -> dict:
     base = dataclasses.asdict(result)
 
     # JSON contract version — consumers must handle missing (default 0 = pre-v1)
-    base["schema_version"] = 1
+    base["schema_version"] = JSON_SCHEMA_VERSION
 
     # Additive field: recommendations grouped by producing category (+ "other"). Same strings as
     # base["recommendations"]; an empty dict means the category is unknown (legacy cached result).
@@ -1622,6 +1703,7 @@ def _audit_result_to_dict(result) -> dict:
             "has_og_title": result.meta.has_og_title,
             "has_og_description": result.meta.has_og_description,
             "has_og_image": result.meta.has_og_image,
+            "og_type": result.meta.og_type,
             "title_text": result.meta.title_text,
             "description_text": result.meta.description_text,
             "description_length": result.meta.description_length,
@@ -1666,6 +1748,12 @@ def _audit_result_to_dict(result) -> dict:
     return base
 
 
+def _cached_str(block, key: str) -> str:
+    """Read an optional string field from a cached sub-dict; anything else becomes an empty string."""
+    value = block.get(key, "") if isinstance(block, dict) else ""
+    return value if isinstance(value, str) else ""
+
+
 def _dict_to_audit_result(data: dict):
     """Reconstruct AuditResult from dictionary (for HTML report)."""
     from geo_optimizer.models.results import (
@@ -1696,6 +1784,7 @@ def _dict_to_audit_result(data: dict):
             bots_blocked=r.get("bots_blocked", []),
             bots_missing=r.get("bots_missing", []),
             bots_partial=r.get("bots_partial", []),
+            ai_training_group=_cached_str(data.get("robots"), "ai_training_group"),
         ),
         llms=LlmsTxtResult(
             found=ll.get("found", False),
@@ -1741,6 +1830,7 @@ def _dict_to_audit_result(data: dict):
             has_og_title=m.get("has_og_title", False),
             has_og_description=m.get("has_og_description", False),
             has_og_image=m.get("has_og_image", False),
+            og_type=m.get("og_type", ""),
             title_text=m.get("title_text", ""),
             description_text=m.get("description_text", ""),
             description_length=m.get("description_length", 0),
@@ -1784,12 +1874,23 @@ def _dict_to_audit_result(data: dict):
                     checks.append(ReadinessCheck(**{k: v for k, v in c.items() if k in check_fields}))
                 except TypeError:
                     continue
+        from geo_optimizer.models.results import AiPreferencesAdvisory
+
+        prefs = ga.get("ai_preferences")
+        advisory = AiPreferencesAdvisory()
+        if isinstance(prefs, dict):
+            # Informational block (never scored): keep only known, correctly typed fields
+            for f in dataclasses.fields(AiPreferencesAdvisory):
+                v = prefs.get(f.name)
+                if isinstance(v, (str, list, dict)) and isinstance(v, type(getattr(advisory, f.name))):
+                    setattr(advisory, f.name, v)
         result.google_ai = GoogleAiReadinessResult(
             checked=ga.get("checked", False),
             points=ga.get("points", 0),
             max_points=ga.get("max_points", 0),
             final_url=ga.get("final_url", ""),
             checks=checks,
+            ai_preferences=advisory,
         )
 
     # Fix #34: reconstruct additional fields if present in cache
@@ -1899,6 +2000,19 @@ def _dict_to_audit_result(data: dict):
         from geo_optimizer.models.results import NegativeSignalsResult
 
         ns = data["negative_signals"]
+        # Payloads cached before the rename stored the empty-href count under
+        # ``broken_links_count``. Read them back as what they actually measured:
+        # no link target was ever verified in those runs.
+        if "empty_links_count" in ns:
+            empty_links_count = ns.get("empty_links_count", 0)
+            has_empty_links = ns.get("has_empty_links", False)
+            broken_links_count = ns.get("broken_links_count")
+            has_broken_links = ns.get("has_broken_links")
+        else:
+            empty_links_count = ns.get("broken_links_count", 0)
+            has_empty_links = ns.get("has_broken_links", False)
+            broken_links_count = None
+            has_broken_links = None
         result.negative_signals = NegativeSignalsResult(
             checked=ns.get("checked", True),
             cta_density_high=ns.get("cta_density_high", False),
@@ -1906,8 +2020,13 @@ def _dict_to_audit_result(data: dict):
             has_popup_signals=ns.get("has_popup_signals", False),
             popup_indicators=ns.get("popup_indicators", []),
             is_thin_content=ns.get("is_thin_content", False),
-            broken_links_count=ns.get("broken_links_count", 0),
-            has_broken_links=ns.get("has_broken_links", False),
+            empty_links_count=empty_links_count,
+            has_empty_links=has_empty_links,
+            broken_links_count=broken_links_count,
+            has_broken_links=has_broken_links,
+            broken_link_samples=ns.get("broken_link_samples", []),
+            links_checked_count=ns.get("links_checked_count", 0),
+            links_check_truncated=ns.get("links_check_truncated", False),
             has_keyword_stuffing=ns.get("has_keyword_stuffing", False),
             stuffed_word=ns.get("stuffed_word", ""),
             stuffed_density=ns.get("stuffed_density", 0.0),
@@ -2152,15 +2271,14 @@ async def ai_faq():
             {
                 "question": "What is GEO Optimizer?",
                 "answer": (
-                    "An open-source toolkit that audits websites for AI"
-                    " search visibility, scoring 0-100 based on 47"
-                    " research-backed methods."
+                    "An open-source toolkit that audits how ready a website is for AI answer engines, scoring it 0-100."
                 ),
             },
             {
                 "question": "How is the score calculated?",
                 "answer": (
-                    "Across 9 rubric v2 categories: Google AI readiness (20pt),"
+                    "Across 9 categories (rubric v5, the default; v2 has the same"
+                    " maxima): Google AI readiness (20pt),"
                     " robots.txt (14pt), schema (14pt), content (14pt),"
                     " brand & entity (12pt), meta (11pt), llms.txt (6pt),"
                     " signals (6pt), and AI discovery (3pt)."
@@ -2272,6 +2390,7 @@ async def analyze_competitors(request: Request, body: CompetitorRequest):
             run_competitive_narrative_analysis,
             target_url=target_url,
             competitor_urls=valid_competitors,
+            load_plugins=server_plugins_enabled(),
         )
     except Exception as exc:
         logger.error("Competitive narrative analysis error: %s", exc)
@@ -2365,6 +2484,8 @@ async def gap_analysis(request: Request, body: GapAnalysisRequest):
         raise HTTPException(status_code=400, detail=error)
 
     # Anti-SSRF validation
+    from geo_optimizer.utils.validators import validate_public_url
+
     safe1, reason1 = validate_public_url(url1)
     if not safe1:
         raise HTTPException(status_code=400, detail=f"Invalid URL 1: {reason1}")
@@ -2375,16 +2496,12 @@ async def gap_analysis(request: Request, body: GapAnalysisRequest):
 
     # Run gap analysis
     try:
-        from geo_optimizer.core.gap_analysis import run_gap_analysis
-
-        result = await asyncio.to_thread(run_gap_analysis, url1=url1, url2=url2)
-
         from geo_optimizer.core.audit import run_full_audit
         from geo_optimizer.core.gap_analysis import build_gap_analysis
 
         # Full audit for both
-        result1 = await asyncio.to_thread(run_full_audit, url1)
-        result2 = await asyncio.to_thread(run_full_audit, url2)
+        result1 = await asyncio.to_thread(run_full_audit, url1, load_plugins=server_plugins_enabled())
+        result2 = await asyncio.to_thread(run_full_audit, url2, load_plugins=server_plugins_enabled())
         result = build_gap_analysis(result1, result2)
     except Exception as exc:
         logger.error("Gap analysis error: %s", exc)
@@ -2394,8 +2511,6 @@ async def gap_analysis(request: Request, body: GapAnalysisRequest):
         ) from exc
 
     # Format response
-    from geo_optimizer.core.gap_analysis import build_gap_analysis
-
     response_data = {
         "weaker_url": result.weaker_url,
         "stronger_url": result.stronger_url,
@@ -2548,5 +2663,26 @@ _register_seo_redirects()
 # application/octet-stream, invalidando il <link rel="preload" as="font">).
 mimetypes.add_type("font/woff2", ".woff2")
 
-# Serve il frontend Astro buildato
-app.mount("/", StaticFiles(directory=static_dir, html=True), name="static")
+
+def _mount_static_or_fallback(app_instance: FastAPI, static_path: Path) -> None:
+    """Mount static files at / if directory exists; otherwise serve a JSON API info endpoint."""
+    if static_path.is_dir():
+        app_instance.mount("/", StaticFiles(directory=static_path, html=True), name="static")
+    else:
+        logger.info("Static directory '%s' does not exist; running in API-only mode.", static_path)
+
+        @app_instance.get("/", include_in_schema=False)
+        @app_instance.head("/", include_in_schema=False)
+        async def _root_headless_fallback():
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "message": "GEO Optimizer web UI is not mounted. The engine API is available.",
+                    "docs": "/docs",
+                    "health": "/health",
+                },
+            )
+
+
+# Serve il frontend Astro buildato (se presente; altrimenti fallback per API-only #680)
+_mount_static_or_fallback(app, static_dir)

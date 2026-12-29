@@ -9,10 +9,10 @@ from __future__ import annotations
 
 from urllib.parse import urljoin
 
-from geo_optimizer.models.config import AI_BOTS, CITATION_BOTS
+from geo_optimizer.models.config import AI_BOTS, AI_TRAINING_ROBOTS_GROUP, CITATION_BOTS
 from geo_optimizer.models.results import RobotsResult
 from geo_optimizer.utils.http import fetch_url
-from geo_optimizer.utils.robots_parser import classify_bot, parse_robots_txt
+from geo_optimizer.utils.robots_parser import classify_bot, parse_robots_txt, usage_group_state
 
 
 def audit_robots_txt(base_url: str, bots: dict | None = None) -> RobotsResult:
@@ -27,6 +27,7 @@ def audit_robots_txt(base_url: str, bots: dict | None = None) -> RobotsResult:
     r, err = fetch_url(robots_url)
 
     result = RobotsResult()
+    result.status_code = int(getattr(r, "status_code", 0) or 0) if r is not None else 0
 
     if err or not r:
         return result
@@ -78,19 +79,26 @@ def audit_robots_txt(base_url: str, bots: dict | None = None) -> RobotsResult:
     if "*" in agent_rules and agent_rules["*"].crawl_delay is not None:
         result.crawl_delay = agent_rules["*"].crawl_delay
     result.sitemaps = _sitemaps(content)
+    result.ai_training_group = usage_group_state(agent_rules, AI_TRAINING_ROBOTS_GROUP)
 
     return result
 
 
-def _audit_robots_from_response(r, bots: dict | None = None) -> RobotsResult:
+def _audit_robots_from_response(
+    r, bots: dict | None = None, *, page_path: str = "/", wildcards: bool = False
+) -> RobotsResult:
     """Analyze robots.txt from an already-downloaded HTTP response.
 
     Args:
         r: HTTP response (or None if fetch failed).
         bots: Dictionary of bots to check. Default: AI_BOTS from config.
               Allows passing extra bots from project_config.extra_bots.
+        page_path: Path (and query) the bots are judged on. "/" keeps the root-only reading (rubrics v1-v4).
+        wildcards: Apply RFC 9309 wildcard matching (rubric v5).
     """
     result = RobotsResult()
+    # requests.Response is falsy for 4xx/5xx, so the status is read before the `not r` shortcut
+    result.status_code = int(getattr(r, "status_code", 0) or 0) if r is not None else 0
 
     if not r or r.status_code != 200:
         return result
@@ -102,7 +110,7 @@ def _audit_robots_from_response(r, bots: dict | None = None) -> RobotsResult:
     agent_rules = parse_robots_txt(content)
 
     for bot, description in effective_bots.items():
-        bot_status = classify_bot(bot, description, agent_rules)
+        bot_status = classify_bot(bot, description, agent_rules, page_path=page_path, wildcards=wildcards)
 
         if bot_status.status == "missing":
             result.bots_missing.append(bot)
@@ -119,7 +127,7 @@ def _audit_robots_from_response(r, bots: dict | None = None) -> RobotsResult:
     # #111 — Distinguish explicit permission from wildcard fallback
     citation_explicit = []
     for bot in CITATION_BOTS:
-        bot_status = classify_bot(bot, "", agent_rules)
+        bot_status = classify_bot(bot, "", agent_rules, page_path=page_path, wildcards=wildcards)
         if bot_status.status in ("allowed", "partial") and not bot_status.via_wildcard:
             citation_explicit.append(bot)
     result.citation_bots_explicit = len(citation_explicit) == len(CITATION_BOTS)
@@ -128,6 +136,7 @@ def _audit_robots_from_response(r, bots: dict | None = None) -> RobotsResult:
     if "*" in agent_rules and agent_rules["*"].crawl_delay is not None:
         result.crawl_delay = agent_rules["*"].crawl_delay
     result.sitemaps = _sitemaps(content)
+    result.ai_training_group = usage_group_state(agent_rules, AI_TRAINING_ROBOTS_GROUP)
 
     return result
 

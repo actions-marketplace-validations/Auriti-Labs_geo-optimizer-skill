@@ -8,10 +8,14 @@ instead of printing — the CLI layer handles display and formatting.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
 import time
-from collections.abc import Callable
-from urllib.parse import urljoin
+from collections.abc import Callable, Iterable
+from typing import Any
+from urllib.parse import urljoin, urlsplit
+
+from geo_optimizer.core.access_gate import apply_access_gate, gate_for_http_status
 
 # ─── Re-exports from split modules (backward compatibility, #402) ────────────
 from geo_optimizer.core.audit_ai_discovery import (
@@ -21,7 +25,7 @@ from geo_optimizer.core.audit_ai_discovery import (
     check_markdown_negotiation_async,
 )
 from geo_optimizer.core.audit_brand import audit_brand_entity  # noqa: F401
-from geo_optimizer.core.audit_cdn import audit_cdn_ai_crawler  # noqa: F401
+from geo_optimizer.core.audit_cdn import audit_cdn_ai_crawler, merge_block_mechanisms  # noqa: F401
 from geo_optimizer.core.audit_content import audit_content_quality  # noqa: F401
 from geo_optimizer.core.audit_google_ai import run_google_ai_checks
 from geo_optimizer.core.audit_js import audit_js_rendering  # noqa: F401
@@ -44,6 +48,7 @@ from geo_optimizer.core.scoring import (  # noqa: F401 (re-exported for backward
     compute_geo_score,
     compute_score_breakdown,
     get_score_band,
+    robots_unavailable,
 )
 from geo_optimizer.models.config import (  # noqa: F401 (VALUABLE_SCHEMAS re-exported)
     ABOUT_LINK_PATTERNS,
@@ -58,6 +63,7 @@ from geo_optimizer.models.config import (  # noqa: F401 (VALUABLE_SCHEMAS re-exp
     KEYWORD_STUFFING_THRESHOLD,
     RECOMMENDATION_BLOCKERS_CATEGORY,
     RECOMMENDATION_OTHER_CATEGORY,
+    REDIRECT_CHAIN_WARN_HOPS,
     ROBOTS_KEY_BOTS_DISPLAY,
     SCORE_BANDS,
     SCORING,
@@ -83,7 +89,12 @@ from geo_optimizer.models.results import (
     SignalsResult,
     WebMcpResult,
 )
-from geo_optimizer.utils.http import fetch_url
+from geo_optimizer.utils.http import (
+    fetch_url,
+    get_response_attempts,
+    reset_attempt_recorder,
+    set_attempt_recorder,
+)
 from geo_optimizer.utils.validators import normalize_url_scheme
 
 # Shared by build_recommendations / build_categorized_recommendations: one (category, text) pair per
@@ -108,6 +119,7 @@ def build_categorized_recommendations(
     multimodal: MultimodalResult | None = None,
     google_ai: GoogleAiReadinessResult | None = None,
     category_max: dict | None = None,
+    score_version: int = DEFAULT_SCORE_VERSION,
 ) -> list[CategorizedRecommendation]:
     """Build the prioritized recommendations as ``(category, text)`` pairs (gap #5).
 
@@ -158,11 +170,18 @@ def build_categorized_recommendations(
     _l_schema: list[str] = []
     _l_webmcp: list[str] = []
     _l_multimodal: list[str] = []
+    _l_ai_prefs: list[str] = []  # Bing AI preferences advisory: informational, never a defect
 
     if google_ai is not None and google_ai.checked:
         for check in google_ai.checks:
             if check.status in ("fail", "warn") and check.max_points:
                 _h_google_ai.append(f"[{check.id}] {check.evidence} — {check.source_url}")
+        _l_ai_prefs.extend(google_ai.ai_preferences.notes)  # advisory notes: low priority, never scored
+        if google_ai.redirect_hops >= REDIRECT_CHAIN_WARN_HOPS:
+            _h_google_ai.append(
+                f"The audited URL redirects {google_ai.redirect_hops} times before the page loads: link to the "
+                "final URL, so crawlers spend one request instead of a chain."
+            )
 
     # ── CRITICAL — blocking signals ─────────────────────────────────────────
     # gap #2: X-Robots-Tag: noindex via HTTP header
@@ -211,7 +230,14 @@ def build_categorized_recommendations(
     # ── HIGH — robots(18pt), llms(18pt), meta title(5pt) ──────────────────
     # Fix #453: split robots recommendation — create vs update
     if not robots.found:
-        _h_robots.append(f"Create robots.txt with Allow rules for AI bots ({ROBOTS_KEY_BOTS_DISPLAY})")
+        if score_version < 3:
+            _h_robots.append(f"Create robots.txt with Allow rules for AI bots ({ROBOTS_KEY_BOTS_DISPLAY})")
+        elif not robots_unavailable(robots):
+            # v3 scores access: a missing robots.txt (4xx) is no finding, but one that cannot be read is
+            _h_robots.append(
+                f"robots.txt could not be read (HTTP {robots.status_code or 'no response'}): crawlers treat a "
+                "server error or timeout as a full block, so fix the response before anything else"
+            )
     elif not robots.citation_bots_ok:
         _h_robots.append(f"Update robots.txt to include all AI bots ({ROBOTS_KEY_BOTS_DISPLAY})")
     # gap #8: Crawl-delay slows AI crawlers — flag when > 10s
@@ -223,7 +249,7 @@ def build_categorized_recommendations(
         )
     if not llms.found:
         _h_llms.append(
-            f"Create /llms.txt for AI indexing: geo llms --base-url {base_url}. "
+            f"Publish an optional /llms.txt guide for compatible tools: geo llms --base-url {base_url}. "
             "Note: llms.txt is an organizational signal, not a proven ranking factor. "
             "It helps structure content for AI systems."
         )
@@ -240,7 +266,7 @@ def build_categorized_recommendations(
         if llms.links_count < 3:
             _m_llms.append(
                 f"llms.txt has only {llms.links_count} links. "
-                "Add more markdown links to key pages for better AI indexing coverage."
+                "Add more markdown links to your key pages so the guide covers them."
             )
         if hasattr(llms, "validation_warnings"):
             for warning in llms.validation_warnings:
@@ -282,8 +308,17 @@ def build_categorized_recommendations(
         _m_schema.append("Add WebSite JSON-LD schema to homepage")
     if not schema.has_organization:
         _m_schema.append("Add Organization JSON-LD schema with name, url, and logo")
-    if not schema.has_faq:
-        _m_schema.append("Add FAQPage schema with site FAQs")
+    # v4: FAQPage markup is advised only where the page shows questions and answers
+    if not schema.has_faq and (score_version < 4 or schema.has_visible_faq):
+        if score_version < 4:
+            _m_schema.append("Add FAQPage schema with site FAQs")
+        else:
+            # Google shows FAQ rich results only for a few authoritative sites (since August 2023),
+            # so v4 does not present this as a Google gain
+            _m_schema.append(
+                "This page shows questions and answers: consider FAQPage markup so other engines and tools "
+                "can read them (Google shows FAQ rich results only for a few authoritative sites)"
+            )
     # gap #3: schema completeness
     for schema_type, missing_fields in getattr(schema, "schema_missing_fields", {}).items():
         _m_schema.append(
@@ -432,6 +467,7 @@ def build_categorized_recommendations(
         ("schema", "schema", _l_schema),
         (None, other, _l_webmcp),
         (None, other, _l_multimodal),
+        (None, other, _l_ai_prefs),
     ]
 
     def _recoverable(category: str | None) -> int:
@@ -483,6 +519,7 @@ def build_recommendations(
     multimodal: MultimodalResult | None = None,
     google_ai: GoogleAiReadinessResult | None = None,
     category_max: dict | None = None,
+    score_version: int = DEFAULT_SCORE_VERSION,
 ) -> list[str]:
     """Build the flat, prioritized list of recommendation texts (backward compatible API).
 
@@ -509,6 +546,7 @@ def build_recommendations(
             multimodal=multimodal,
             google_ai=google_ai,
             category_max=category_max,
+            score_version=score_version,
         )
     ]
 
@@ -545,6 +583,7 @@ def _build_audit_result(
     hallucination_bait=None,  # v4.10: Hallucination Bait Detection (#377)
     google_ai=None,  # v4.19: Google AI readiness
     score_version: int = DEFAULT_SCORE_VERSION,
+    load_plugins: bool = True,
 ) -> AuditResult:
     """Build AuditResult from sub-audits (fix #97: shared sync/async logic).
 
@@ -563,6 +602,7 @@ def _build_audit_result(
         soup: BeautifulSoup of the homepage (optional, passed to plugins).
         extra_checks: Dict with pre-computed results (not used internally).
         signals: Technical signals v4.0 (lang, RSS, freshness).
+        load_plugins: If False, neither load nor run ``geo_optimizer.checks`` plugins.
 
     Returns:
         Complete AuditResult with score, band, recommendations and plugins.
@@ -736,15 +776,17 @@ def _build_audit_result(
         multimodal=effective_multimodal,
         google_ai=effective_google_ai,
         category_max=CATEGORY_MAX_BY_VERSION[score_version],
+        score_version=score_version,
     )
 
     # Fix #460: load entry_point plugins if not already loaded (API + MCP callers)
-    CheckRegistry.load_entry_points()
+    if load_plugins:
+        CheckRegistry.load_entry_points()
 
     # Fix #104: run plugins registered in CheckRegistry
     # Their results do not affect the base score
     plugin_results = {}
-    if CheckRegistry.all():
+    if load_plugins and CheckRegistry.all():
         check_results = CheckRegistry.run_all(base_url, soup=soup)
         plugin_results = {
             r.name: {
@@ -811,6 +853,7 @@ def _build_audit_result(
         ai_discovery=effective_ai_discovery,
         score_breakdown=breakdown,
         cdn_check=effective_cdn,
+        bot_blocks=merge_block_mechanisms(robots, effective_cdn),
         js_rendering=effective_js,
         brand_entity=effective_brand_entity,
         webmcp=effective_webmcp,
@@ -829,6 +872,9 @@ def _build_audit_result(
         score_version=score_version,
         score_max=dict(CATEGORY_MAX_BY_VERSION[score_version]),
     )
+
+    if score_version >= 6:
+        apply_access_gate(result)
 
     # v4.7: Multi-Platform Citation Profile (#228) — computed post-construction
     if platform_citation is not None:
@@ -862,10 +908,69 @@ def _set_error_recommendations(result: AuditResult, recommendations: list[str]) 
     result.recommendations_by_category = {RECOMMENDATION_OTHER_CATEGORY: list(recommendations)}
 
 
+def _robots_judgement(url: str, score_version: int) -> dict:
+    """Keyword arguments that make the robots check page-aware: rubric v5 and later judge the bots on the
+    audited page, with RFC 9309 wildcard matching. Earlier rubrics get no arguments and read the root only.
+
+    ``url`` is the URL as requested: the audit trims a trailing slash from its working copy, and
+    ``/blog/`` is not ``/blog`` to a ``Disallow: /blog/``.
+    """
+    if score_version < 5:
+        return {}
+    parts = urlsplit(normalize_url_scheme(url))
+    return {"page_path": (parts.path or "/") + (f"?{parts.query}" if parts.query else ""), "wildcards": True}
+
+
+def _redirect_hops(response: object) -> int:
+    """Redirects the fetch followed before ``response``; 0 when the response carries no count."""
+    hops = getattr(response, "redirect_hops", 0)
+    return hops if isinstance(hops, int) and not isinstance(hops, bool) else 0
+
+
 def _notify(on_step: Callable[[str], None] | None, step: str) -> None:
     """Segnala l'inizio di una fase reale al chiamante (la CLI mostra il progresso)."""
     if on_step is not None:
         on_step(step)
+
+
+def _extract_failed_auxiliary_fetches(
+    aux_fetches: Iterable[tuple[str, object | None, str | None]],
+) -> list[str]:
+    """Identify auxiliary files that failed to fetch (#557).
+
+    Returns a list of fixed file names (e.g. 'robots.txt') that either
+    timed out/failed at network level (resp is None with err), returned a 429
+    (Too Many Requests), or returned a 5xx server error.
+    404 and other 4xx responses (except 429) are expected when optional
+    files do not exist and are not considered fetch errors, consistent
+    with RFC 9309 and robots_unavailable().
+    """
+    failed: list[str] = []
+    for name, resp, err in aux_fetches:
+        if resp is None:
+            if err:
+                failed.append(name)
+        else:
+            status_code = getattr(resp, "status_code", None)
+            if status_code is not None and (status_code == 429 or status_code >= 500):
+                failed.append(name)
+    return failed
+
+
+_audit_telemetry: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
+    "_audit_telemetry", default=None
+)
+
+
+def get_audit_telemetry() -> dict[str, Any]:
+    """Return execution telemetry from the most recent audit in current context (#557)."""
+    val = _audit_telemetry.get()
+    return dict(val) if val is not None else {}
+
+
+def reset_audit_telemetry() -> None:
+    """Reset execution telemetry for current context (#557)."""
+    _audit_telemetry.set({})
 
 
 def run_full_audit(
@@ -874,6 +979,8 @@ def run_full_audit(
     project_config=None,
     on_step: Callable[[str], None] | None = None,
     score_version: int = DEFAULT_SCORE_VERSION,
+    load_plugins: bool = True,
+    check_links: bool = False,
 ) -> AuditResult:
     """Run complete audit and return AuditResult with all sub-results, score, band, and recommendations.
 
@@ -882,8 +989,13 @@ def run_full_audit(
         use_cache: If True, use disk cache for HTTP requests.
         project_config: Optional ProjectConfig — if it has extra_bots, merges them with AI_BOTS (fix #120).
         on_step: Optional callback called with the name of each phase (AUDIT_STEPS) as it starts.
+        load_plugins: If False, installed ``geo_optimizer.checks`` plugins are neither loaded nor run.
+        check_links: If True, internal links are fetched to verify their targets
+            (extra HTTP requests, capped at LINK_CHECK_MAX_REQUESTS). Default False
+            leaves the broken-link fields unverified (``None``).
     """
     _t0 = time.perf_counter()
+    _audit_telemetry.set({"fetch_errors": [], "attempts": 1})
     _notify(on_step, AUDIT_STEPS[0])
     from bs4 import BeautifulSoup
 
@@ -898,27 +1010,46 @@ def run_full_audit(
     # Fetch homepage (with optional cache)
     # r is CachedResponse (disk cache hit) or requests.Response (live fetch)
     err: str | None
-    if use_cache:
-        from geo_optimizer.utils.cache import FileCache
 
-        cache = FileCache()
-        cached = cache.get(base_url)
-        if cached:
-            # Build response-like object from cache (fix #83: use dataclass)
-            status_code, text, headers = cached
-            r = CachedResponse(
-                status_code=status_code,
-                text=text,
-                content=text.encode("utf-8"),
-                headers=headers,
-            )
-            err = None
+    def _record_homepage_attempts(attempts: int) -> None:
+        telemetry = dict(_audit_telemetry.get() or {})
+        telemetry["attempts"] = max(telemetry.get("attempts", 1), attempts)
+        _audit_telemetry.set(telemetry)
+
+    token = set_attempt_recorder(_record_homepage_attempts)
+    try:
+        if use_cache:
+            from geo_optimizer.utils.cache import FileCache
+
+            cache = FileCache()
+            cached = cache.get(base_url)
+            if cached:
+                # Build response-like object from cache (fix #83: use dataclass)
+                status_code, text, headers = cached
+                r = CachedResponse(
+                    status_code=status_code,
+                    text=text,
+                    content=text.encode("utf-8"),
+                    headers=headers,
+                )
+                err = None
+                telemetry = dict(_audit_telemetry.get() or {})
+                telemetry["attempts"] = 1
+                _audit_telemetry.set(telemetry)
+            else:
+                r, err = fetch_url(base_url)  # type: ignore[assignment]
+                if r is not None and not err and r.status_code in (200, 203):
+                    cache.put(base_url, r.status_code, r.text, dict(r.headers))
         else:
             r, err = fetch_url(base_url)  # type: ignore[assignment]
-            if r is not None and not err and r.status_code in (200, 203):
-                cache.put(base_url, r.status_code, r.text, dict(r.headers))
-    else:
-        r, err = fetch_url(base_url)  # type: ignore[assignment]
+    finally:
+        reset_attempt_recorder(token)
+
+    if r is not None:
+        resp_attempts = get_response_attempts(r)
+        telemetry = dict(_audit_telemetry.get() or {})
+        telemetry["attempts"] = max(telemetry.get("attempts", 1), resp_attempts)
+        _audit_telemetry.set(telemetry)
     # `r is None`, not `not r`: requests.Response.__bool__ is `ok`, so any 4xx/5xx
     # is falsy and would land here — reporting "Connection failed" for a request
     # that succeeded, and skipping the status branch below that exists to name the
@@ -943,6 +1074,8 @@ def run_full_audit(
             score_version=score_version,
             score_max=dict(CATEGORY_MAX_BY_VERSION[score_version]),
         )
+        if score_version >= 6:
+            result.access_gate = gate_for_http_status(r.status_code)
         _set_error_recommendations(
             result, [f"Site returned HTTP {r.status_code}. Check for Cloudflare/WAF blocks or server errors."]
         )
@@ -971,18 +1104,32 @@ def run_full_audit(
     ai_faq_url = urljoin(base_url, "/ai/faq.json")
     ai_service_url = urljoin(base_url, "/ai/service.json")
 
-    r_robots, _ = fetch_url(robots_url_full)
-    r_llms, _ = fetch_url(llms_url_full)
-    r_llms_full, _ = fetch_url(llms_full_url)
-    r_ai_txt, _ = fetch_url(ai_txt_url)
-    r_ai_summary, _ = fetch_url(ai_summary_url)
-    r_ai_faq, _ = fetch_url(ai_faq_url)
-    r_ai_service, _ = fetch_url(ai_service_url)
+    r_robots, err_robots = fetch_url(robots_url_full)
+    r_llms, err_llms = fetch_url(llms_url_full)
+    r_llms_full, err_llms_full = fetch_url(llms_full_url)
+    r_ai_txt, err_ai_txt = fetch_url(ai_txt_url)
+    r_ai_summary, err_ai_summary = fetch_url(ai_summary_url)
+    r_ai_faq, err_ai_faq = fetch_url(ai_faq_url)
+    r_ai_service, err_ai_service = fetch_url(ai_service_url)
+
+    aux_fetches = (
+        ("robots.txt", r_robots, err_robots),
+        ("llms.txt", r_llms, err_llms),
+        ("llms-full.txt", r_llms_full, err_llms_full),
+        (".well-known/ai.txt", r_ai_txt, err_ai_txt),
+        ("/ai/summary.json", r_ai_summary, err_ai_summary),
+        ("/ai/faq.json", r_ai_faq, err_ai_faq),
+        ("/ai/service.json", r_ai_service, err_ai_service),
+    )
+    fetch_errors = _extract_failed_auxiliary_fetches(aux_fetches)
+    telemetry = dict(_audit_telemetry.get() or {})
+    telemetry["fetch_errors"] = fetch_errors
+    _audit_telemetry.set(telemetry)
 
     _notify(on_step, AUDIT_STEPS[1])
     # Run all sub-audits using the pre-downloaded responses
     # Fix #120: pass effective_bots which includes any extra_bots from project_config
-    robots = _audit_robots_from_response(r_robots, bots=effective_bots)
+    robots = _audit_robots_from_response(r_robots, bots=effective_bots, **_robots_judgement(url, score_version))
     llms = _audit_llms_from_response(r_llms, r_full=r_llms_full, url=llms_url_full)
     schema = audit_schema(soup, base_url)
     meta = audit_meta_tags(soup, base_url)
@@ -1008,6 +1155,7 @@ def run_full_audit(
         )
     else:
         google_ai_result = GoogleAiReadinessResult()
+    google_ai_result.redirect_hops = _redirect_hops(r)
     content = audit_content_quality(soup, base_url, soup_clean=soup_clean)
 
     # v4.1: AI discovery endpoints audit (usa risposte pre-scaricate)
@@ -1029,8 +1177,17 @@ def run_full_audit(
     # v4.3: WebMCP Readiness check (#233) — zero extra HTTP fetch (#535: ai_disc reused)
     webmcp_result = audit_webmcp_readiness(soup, r.text, schema, ai_disc)
 
-    # v4.3: Negative Signals detection — zero HTTP fetch
-    negative_signals_result = audit_negative_signals(soup, r.text, content, meta, schema, soup_clean=soup_clean)
+    # v4.3: Negative Signals detection — zero HTTP fetch unless --check-links
+    negative_signals_result = audit_negative_signals(
+        soup,
+        r.text,
+        content,
+        meta,
+        schema,
+        soup_clean=soup_clean,
+        base_url=base_url,
+        check_links=check_links,
+    )
 
     # v4.4: Prompt Injection Pattern Detection (#276) — zero HTTP fetch
     from geo_optimizer.core.injection_detector import audit_prompt_injection
@@ -1078,6 +1235,7 @@ def run_full_audit(
         trust_stack=trust_stack_result,
         google_ai=google_ai_result,
         score_version=score_version,
+        load_plugins=load_plugins,
     )
 
     # gap #10: brand sentiment analysis — opt-in, requires project_config.brand_name
@@ -1105,6 +1263,8 @@ async def run_full_audit_async(
     project_config=None,
     on_step: Callable[[str], None] | None = None,
     score_version: int = DEFAULT_SCORE_VERSION,
+    load_plugins: bool = True,
+    check_links: bool = False,
 ) -> AuditResult:
     """Async variant of the full audit with parallel fetch (httpx).
 
@@ -1118,10 +1278,15 @@ async def run_full_audit_async(
         url: URL of the site to analyze.
         project_config: Optional ProjectConfig — if it has extra_bots, merges them with AI_BOTS.
         on_step: Optional callback called with the name of each phase (AUDIT_STEPS) as it starts.
+        load_plugins: If False, installed ``geo_optimizer.checks`` plugins are neither loaded nor run.
+        check_links: If True, internal links are fetched to verify their targets.
+            The verification itself is synchronous (it reuses the anti-SSRF
+            ``fetch_url``), so it is not parallelised with the rest of the audit.
 
     Requires: pip install geo-optimizer-skill[async]
     """
     _t0 = time.perf_counter()
+    _audit_telemetry.set({"fetch_errors": [], "attempts": 1})
     _notify(on_step, AUDIT_STEPS[0])
     from bs4 import BeautifulSoup
 
@@ -1160,14 +1325,28 @@ async def run_full_audit_async(
 
     # Extract responses
     r_home, err_home = responses.get(base_url, (None, "URL not requested"))
-    r_robots, _ = responses.get(robots_url, (None, None))
-    r_llms, _ = responses.get(llms_url, (None, None))
-    r_llms_full, _ = responses.get(llms_full_url, (None, None))
+    r_robots, err_robots = responses.get(robots_url, (None, None))
+    r_llms, err_llms = responses.get(llms_url, (None, None))
+    r_llms_full, err_llms_full = responses.get(llms_full_url, (None, None))
     # AI discovery responses
-    r_ai_txt, _ = responses.get(ai_txt_url, (None, None))
-    r_ai_summary, _ = responses.get(ai_summary_url, (None, None))
-    r_ai_faq, _ = responses.get(ai_faq_url, (None, None))
-    r_ai_service, _ = responses.get(ai_service_url, (None, None))
+    r_ai_txt, err_ai_txt = responses.get(ai_txt_url, (None, None))
+    r_ai_summary, err_ai_summary = responses.get(ai_summary_url, (None, None))
+    r_ai_faq, err_ai_faq = responses.get(ai_faq_url, (None, None))
+    r_ai_service, err_ai_service = responses.get(ai_service_url, (None, None))
+
+    aux_fetches_async = (
+        ("robots.txt", r_robots, err_robots),
+        ("llms.txt", r_llms, err_llms),
+        ("llms-full.txt", r_llms_full, err_llms_full),
+        (".well-known/ai.txt", r_ai_txt, err_ai_txt),
+        ("/ai/summary.json", r_ai_summary, err_ai_summary),
+        ("/ai/faq.json", r_ai_faq, err_ai_faq),
+        ("/ai/service.json", r_ai_service, err_ai_service),
+    )
+    fetch_errors_async = _extract_failed_auxiliary_fetches(aux_fetches_async)
+    telemetry_async = dict(_audit_telemetry.get() or {})
+    telemetry_async["fetch_errors"] = fetch_errors_async
+    _audit_telemetry.set(telemetry_async)
 
     if err_home or r_home is None:
         result = AuditResult(
@@ -1189,6 +1368,8 @@ async def run_full_audit_async(
             score_version=score_version,
             score_max=dict(CATEGORY_MAX_BY_VERSION[score_version]),
         )
+        if score_version >= 6:
+            result.access_gate = gate_for_http_status(r_home.status_code)
         _set_error_recommendations(
             result, [f"Site returned HTTP {r_home.status_code}. Check for Cloudflare/WAF blocks or server errors."]
         )
@@ -1207,7 +1388,7 @@ async def run_full_audit_async(
 
     _notify(on_step, AUDIT_STEPS[1])
     # Sub-audit robots.txt (uses pre-fetched response with extra_bots)
-    robots = _audit_robots_from_response(r_robots, bots=effective_bots)
+    robots = _audit_robots_from_response(r_robots, bots=effective_bots, **_robots_judgement(url, score_version))
 
     # Sub-audit llms.txt (uses pre-fetched response). On a CDN/WAF 403/406 it
     # retries with a browser-like UA through the synchronous fetch_url: run it in
@@ -1240,6 +1421,7 @@ async def run_full_audit_async(
         )
     else:
         google_ai_result = GoogleAiReadinessResult()
+    google_ai_result.redirect_hops = _redirect_hops(r_home)
     content = audit_content_quality(soup, base_url, soup_clean=soup_clean)
 
     # v4.1: AI discovery from pre-fetched responses
@@ -1265,8 +1447,17 @@ async def run_full_audit_async(
     # v4.3: WebMCP Readiness check (#233) — zero extra HTTP fetch (#535: ai_disc reused)
     webmcp_result = audit_webmcp_readiness(soup, r_home.text, schema, ai_disc)
 
-    # v4.3: Negative Signals detection — zero HTTP fetch
-    negative_signals_result = audit_negative_signals(soup, r_home.text, content, meta, schema, soup_clean=soup_clean)
+    # v4.3: Negative Signals detection — zero HTTP fetch unless --check-links
+    negative_signals_result = audit_negative_signals(
+        soup,
+        r_home.text,
+        content,
+        meta,
+        schema,
+        soup_clean=soup_clean,
+        base_url=base_url,
+        check_links=check_links,
+    )
 
     # v4.4: Prompt Injection Pattern Detection (#276) — zero HTTP fetch
     from geo_optimizer.core.injection_detector import audit_prompt_injection
@@ -1314,6 +1505,7 @@ async def run_full_audit_async(
         trust_stack=trust_stack_result,
         google_ai=google_ai_result,
         score_version=score_version,
+        load_plugins=load_plugins,
     )
 
     # gap #10: brand sentiment analysis — opt-in, requires project_config.brand_name

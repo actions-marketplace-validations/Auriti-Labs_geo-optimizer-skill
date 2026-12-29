@@ -14,6 +14,7 @@ from pathlib import Path
 
 import click
 
+from geo_optimizer.cli.cloud_note import emit_cloud_note
 from geo_optimizer.cli.formatters import (
     format_audit_json,
     format_audit_text,
@@ -21,12 +22,13 @@ from geo_optimizer.cli.formatters import (
     format_batch_audit_text,
 )
 from geo_optimizer.core.audit import run_full_audit
-from geo_optimizer.core.batch_audit import run_batch_audit
+from geo_optimizer.core.batch_audit import read_urls_file, run_batch_audit, run_batch_audit_urls
 from geo_optimizer.core.history import HistoryStore, summarize_history
 from geo_optimizer.core.llms_generator import discover_sitemap
 from geo_optimizer.models.config import (
     DEFAULT_HISTORY_RETENTION_DAYS,
     DEFAULT_SCORE_VERSION,
+    LINK_CHECK_MAX_REQUESTS,
     resolve_user_agent_override,
     set_user_agent_override,
 )
@@ -83,6 +85,13 @@ def _history_footer(history_result, history_entry) -> str:
     "--sitemap", default=None, help="XML sitemap URL for batch auditing (e.g. https://example.com/sitemap.xml)"
 )
 @click.option(
+    "--urls-file",
+    type=click.Path(exists=True, dir_okay=False),
+    default=None,
+    help="Text or CSV file with one URL per row (first column) for batch auditing, "
+    "instead of --sitemap. Limited by --max-urls. Text or JSON output only.",
+)
+@click.option(
     "--format",
     "output_format",
     type=click.Choice(["text", "json", "rich", "html", "pdf", "github", "sarif", "junit"]),
@@ -107,10 +116,10 @@ def _history_footer(history_result, history_entry) -> str:
 @click.option("--concurrency", default=5, type=int, show_default=True, help="Concurrent page audits in sitemap mode")
 @click.option(
     "--score-version",
-    type=click.Choice(["1", "2"]),
+    type=click.Choice(["1", "2", "3", "4", "5", "6"]),
     default=str(DEFAULT_SCORE_VERSION),
     show_default=True,
-    help="Scoring rubric: 2 (Google AI readiness, default) or 1 (legacy, to compare with old history)",
+    help="Scoring rubric: 2 (Google AI readiness), 3 (v2 with robots.txt scored as access, opt-in), 4 (v3 plus schema scored by page type, opt-in), 5 (v4 plus robots judged on the page and a stricter schema visibility check, default), 6 (v5 plus an access gate that caps the score of a page AI crawlers cannot read, opt-in) or 1 (legacy, to compare with old history)",
 )
 @click.option("--save-history", is_flag=True, help="Save the audit result in local GEO history")
 @click.option("--regression", is_flag=True, help="Exit with code 1 if score regressed vs the previous saved snapshot")
@@ -129,6 +138,13 @@ def _history_footer(history_result, history_entry) -> str:
     help="Minimum score threshold (0-100). Exit code 1 if score is below.",
 )
 @click.option(
+    "--check-links",
+    is_flag=True,
+    help=f"Verify that internal links resolve: SENDS UP TO {LINK_CHECK_MAX_REQUESTS} EXTRA HTTP REQUESTS "
+    "to the audited host (external links are never requested). Without this flag the broken-link "
+    "fields are reported as not verified, not as zero.",
+)
+@click.option(
     "--user-agent",
     default=None,
     help="Override the User-Agent sent when fetching the site (also via GEO_USER_AGENT). "
@@ -137,6 +153,7 @@ def _history_footer(history_result, history_entry) -> str:
 def audit(
     url,
     sitemap,
+    urls_file,
     output_format,
     output_file,
     verbose,
@@ -153,6 +170,7 @@ def audit(
     retention_days,
     history_db,
     threshold,
+    check_links,
     user_agent,
 ):
     """Audit a website's GEO (Generative Engine Optimization) readiness."""
@@ -173,7 +191,7 @@ def audit(
     if output_file is None:
         output_file = project_config.audit.output
     if output_format is None:
-        output_format = project_config.audit.format or _default_format(sitemap or max_pages, output_file)
+        output_format = project_config.audit.format or _default_format(sitemap or urls_file or max_pages, output_file)
     if not cache:
         cache = project_config.audit.cache
 
@@ -191,12 +209,20 @@ def audit(
     else:
         min_score = project_config.audit.min_score
 
-    if not url and not sitemap and not clear_cache:
-        raise click.UsageError("Missing '--url' or '--sitemap' option. Specify via CLI or in .geo-optimizer.yml")
+    if urls_file and (url or sitemap or max_pages):
+        raise click.UsageError("Use '--urls-file' alone, not with '--url', '--sitemap' or '--max-pages'")
+    if not url and not sitemap and not urls_file and not clear_cache:
+        raise click.UsageError(
+            "Missing '--url', '--sitemap' or '--urls-file' option. Specify via CLI or in .geo-optimizer.yml"
+        )
     if url and sitemap:
         raise click.UsageError("Use either '--url' or '--sitemap', not both")
     if max_pages and not url:
         raise click.UsageError("'--max-pages' needs '--url' (with '--sitemap' use '--max-urls')")
+    if check_links and (sitemap or urls_file or max_pages):
+        # The request cap is per page: multiplying it by every sitemap URL is not
+        # a cost the user asked for by setting a single flag.
+        raise click.UsageError("'--check-links' audits one page: use it with '--url', not '--sitemap'/'--max-pages'")
     if max_pages:
         # Reuse the batch path: find the sitemap from the site, then audit N of its pages.
         sitemap = discover_sitemap(normalize_url_scheme(url))
@@ -204,7 +230,7 @@ def audit(
             click.echo(f"\n❌ No sitemap found for {url}; '--max-pages' needs one.", err=True)
             sys.exit(1)
         url, max_urls = None, max_pages
-    if sitemap and (save_history or regression):
+    if (sitemap or urls_file) and (save_history or regression):
         raise click.UsageError("'--save-history' and '--regression' are supported only with '--url'")
 
     # Handle --clear-cache
@@ -222,11 +248,28 @@ def audit(
 
         CheckRegistry.load_entry_points()
 
-    if sitemap and output_format not in {"text", "json"}:
-        raise click.UsageError("Batch audit via '--sitemap' supports only '--format text' or '--format json'")
+    if (sitemap or urls_file) and output_format not in {"text", "json"}:
+        raise click.UsageError(
+            "Batch audit via '--sitemap' or '--urls-file' supports only '--format text' or '--format json'"
+        )
 
-    target_url = sitemap or url
-    safe, reason = validate_public_url(normalize_url_scheme(target_url))
+    batch_urls: list[str] = []
+    if urls_file:
+        try:
+            batch_urls, refused = read_urls_file(urls_file)
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            click.echo(f"\n❌ Cannot read '{urls_file}': {type(exc).__name__}", err=True)
+            sys.exit(1)
+        for value, why in refused:
+            click.echo(f"⚠️  Skipped {value[:80]}: {why}", err=True)
+        if not batch_urls:
+            click.echo("\n❌ No valid public URLs in the file.", err=True)
+            sys.exit(1)
+        target_url = f"file:{Path(urls_file).name}"
+        safe, reason = True, None
+    else:
+        target_url = sitemap or url
+        safe, reason = validate_public_url(normalize_url_scheme(target_url))
     if not safe:
         hint = (
             " Please use a public URL (e.g., https://example.com)."
@@ -237,7 +280,22 @@ def audit(
         sys.exit(1)
 
     try:
-        if sitemap:
+        if batch_urls:
+            if output_format != "json":
+                click.echo(f"⏳ Starting GEO batch analysis of {len(batch_urls)} URLs...", err=True)
+            result = run_batch_audit_urls(
+                batch_urls,
+                source=target_url,
+                use_cache=cache,
+                project_config=project_config,
+                max_urls=max_urls,
+                concurrency=concurrency,
+                score_version=score_version,
+                load_plugins=not no_plugins,
+            )
+            if output_format != "json":
+                click.echo("✅ Batch analysis complete.\n", err=True)
+        elif sitemap:
             if output_format != "json":
                 click.echo("⏳ Starting GEO batch analysis from sitemap...", err=True)
                 click.echo("⏳ Discovering URLs and aggregating category scores...", err=True)
@@ -248,6 +306,7 @@ def audit(
                 max_urls=max_urls,
                 concurrency=concurrency,
                 score_version=score_version,
+                load_plugins=not no_plugins,
             )
             if output_format != "json":
                 click.echo("✅ Batch analysis complete.\n", err=True)
@@ -269,6 +328,10 @@ def audit(
                 audit_kwargs = {"project_config": project_config, "on_step": on_step}
                 if score_version != DEFAULT_SCORE_VERSION:
                     audit_kwargs["score_version"] = score_version
+                if no_plugins:
+                    audit_kwargs["load_plugins"] = False
+                if check_links:
+                    audit_kwargs["check_links"] = True
                 if _use_async:
                     return asyncio.run(run_full_audit_async(url, **audit_kwargs))
                 return run_full_audit(url, use_cache=cache, **audit_kwargs)
@@ -309,9 +372,9 @@ def audit(
         history_entry = store.save_audit_result(result, retention_days=retention_days)
         history_result = store.build_history_result(result.url, retention_days=retention_days)
 
-    if sitemap and output_format == "json":
+    if (sitemap or batch_urls) and output_format == "json":
         output = format_batch_audit_json(result)
-    elif sitemap:
+    elif sitemap or batch_urls:
         output = format_batch_audit_text(result)
     elif output_format == "json":
         if persist_history:
@@ -390,10 +453,12 @@ def audit(
     else:
         click.echo(output)
 
+    emit_cloud_note(output_format, output_file)
+
     # Fix #145/#121: exit code if score < minimum threshold
     # --threshold CLI → exit 1 (standard CI convention)
     # min_score from .geo-optimizer.yml → exit 2 (to distinguish from CLI)
-    result_score = result.average_score if sitemap else result.score
+    result_score = result.average_score if (sitemap or batch_urls) else result.score
 
     regression_failed = bool(history_result and regression and history_result.regression_detected)
 

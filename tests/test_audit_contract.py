@@ -191,6 +191,30 @@ def test_web_api_has_schema_version():
     assert data["schema_version"] == 1
 
 
+def test_cli_json_has_schema_version():
+    """`geo audit --format json` carries schema_version, pinned to the frozen fixture (no FastAPI needed)."""
+    from geo_optimizer.cli.formatters import format_audit_json
+
+    fixture = json.loads(_FIXTURE_PATH.read_text())
+
+    data = json.loads(format_audit_json(_make_minimal_audit_result()))
+
+    assert "schema_version" in data, "schema_version missing from CLI JSON"
+    assert data["schema_version"] == fixture["_contract_version"] == 1
+
+
+def test_cli_and_web_api_share_schema_version():
+    """The CLI JSON and the web API report the same contract version."""
+    from geo_optimizer.cli.formatters import format_audit_json
+
+    result = _make_minimal_audit_result()
+
+    cli_data = json.loads(format_audit_json(result))
+    web_data = _call_audit_result_to_dict(result)
+
+    assert cli_data["schema_version"] == web_data["schema_version"]
+
+
 def test_web_api_required_top_level_keys():
     """Web API must include all required top-level keys from fixture contract."""
     fixture = json.loads(_FIXTURE_PATH.read_text())
@@ -350,6 +374,25 @@ def test_cli_json_breakdown_keeps_negative_penalty():
 
     assert data["score_breakdown"]["negative_penalty"] == -5
     assert "score_penalty" not in data
+
+
+def test_web_api_includes_bot_blocks_but_not_run_timestamp():
+    """Il web API espone bot_blocks verbatim ma non run_timestamp (chiave solo CLI, #794)."""
+    result = _make_minimal_audit_result()
+    result.bot_blocks = [{"bot": "GPTBot", "mechanism": "both"}]
+
+    data = _call_audit_result_to_dict(result)
+
+    assert data["bot_blocks"] == [{"bot": "GPTBot", "mechanism": "both"}]
+    assert "run_timestamp" not in data
+    assert data["timestamp"] == result.timestamp
+
+
+def test_web_api_bot_blocks_defaults_to_empty_list():
+    """Senza blocchi, bot_blocks è presente e vuoto (mai assente) nel web API."""
+    data = _call_audit_result_to_dict(_make_minimal_audit_result())
+
+    assert data["bot_blocks"] == []
 
 
 def test_web_api_score_penalty_with_clamp_at_zero():

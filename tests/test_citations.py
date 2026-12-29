@@ -98,15 +98,84 @@ class TestRunCitationCheck:
 
         assert result.brand_mention_rate == 1.0
 
-    def test_domain_cited_in_text_for_parametric_providers(self):
-        """Providers without a citations list still count URLs in the answer text."""
+    def test_url_in_answer_text_is_not_a_citation(self):
+        """A URL the model wrote is tracked apart: it is not a source the provider returned."""
         with patch.object(citations_mod, "query_llm") as mock_q:
             mock_q.return_value = LLMResponse(
                 text="See https://www.acme.com/docs for details.", model="gpt-4o-mini", provider="openai"
             )
             result = run_citation_check("Acme", "acme.com", provider="openai", api_key="sk-test")
 
-        assert result.domain_citation_rate == 1.0
+        assert result.domain_citation_rate == 0.0
+        assert result.url_mention_rate == 1.0
+        entry = result.entries[0]
+        assert entry.url_mentioned and not entry.domain_cited and not entry.provider_source_cited
+        # the URL names the site, so it is a brand mention even without the brand word
+        assert result.brand_mention_rate == 1.0
+        assert result.verdict == "mentioned_only"
+
+    def test_url_mention_rate_over_several_runs(self):
+        with patch.object(citations_mod, "query_llm") as mock_q:
+            mock_q.side_effect = [
+                LLMResponse(text="See https://acme.com/docs", model="m", provider="openai"),
+                LLMResponse(text="No link here.", model="m", provider="openai"),
+            ]
+            result = run_citation_check(
+                "Acme", "acme.com", queries=["best CRM"], provider="openai", api_key="sk-test", runs=2
+            )
+
+        assert result.total_answers == 2
+        assert result.url_mention_rate == 0.5
+        assert result.domain_citation_rate == 0.0
+
+    def test_answers_without_sources_are_counted(self):
+        """An answer that returns no source at all is reported apart, with its share of all answers."""
+        with patch.object(citations_mod, "query_llm") as mock_q:
+            mock_q.side_effect = [
+                _sonar_response("Acme is a CRM.", citations=["https://acme.com/a", "https://other.com/x"]),
+                _sonar_response("Acme is a CRM."),
+                _sonar_response("Acme is a CRM.", citations=[]),
+                _sonar_response("Nothing relevant.", citations=["https://other.com/y"]),
+            ]
+            result = run_citation_check(
+                "Acme", "acme.com", queries=["best CRM"], provider="perplexity", api_key="pplx-test", runs=4
+            )
+
+        assert result.total_answers == 4
+        assert result.answers_without_sources == 2
+        assert result.no_citation_answer_rate == 0.5
+        # The existing numbers do not move.
+        assert result.domain_citation_rate == 0.25
+        assert result.brand_mention_rate == 0.75
+
+    def test_no_answer_without_sources_reads_zero(self):
+        with patch.object(citations_mod, "query_llm") as mock_q:
+            mock_q.return_value = _sonar_response("Acme.", citations=["https://acme.com"])
+            result = run_citation_check("Acme", "acme.com", queries=["q"], provider="perplexity", api_key="k", runs=2)
+
+        assert result.answers_without_sources == 0
+        assert result.no_citation_answer_rate == 0.0
+
+    def test_failed_calls_are_not_answers_without_sources(self):
+        with patch.object(citations_mod, "query_llm") as mock_q:
+            mock_q.side_effect = [
+                LLMResponse(text="", model="m", provider="perplexity", error="timeout"),
+                _sonar_response("Acme.", citations=[]),
+            ]
+            result = run_citation_check("Acme", "acme.com", queries=["q"], provider="perplexity", api_key="k", runs=2)
+
+        assert result.total_answers == 1
+        assert result.answers_without_sources == 1
+        assert result.no_citation_answer_rate == 1.0
+
+    def test_provider_source_sets_provider_source_cited(self):
+        with patch.object(citations_mod, "query_llm") as mock_q:
+            mock_q.return_value = _sonar_response("Acme is one option.", citations=["https://acme.com/pricing"])
+            result = run_citation_check("Acme", "acme.com", provider="perplexity", api_key="pk-test")
+
+        entry = result.entries[0]
+        assert entry.provider_source_cited and entry.domain_cited and not entry.url_mentioned
+        assert result.url_mention_rate == 0.0
 
     def test_custom_queries_override_templates(self):
         with patch.object(citations_mod, "query_llm") as mock_q:
@@ -267,6 +336,36 @@ class TestCitationsCli:
         assert "95% CI" in result.output
         assert "Verdict stable" in result.output
 
+    def test_cli_samples_each_query_eight_times_by_default(self, monkeypatch):
+        monkeypatch.setenv("PERPLEXITY_API_KEY", "pk-test")
+        with patch.object(citations_mod, "query_llm") as mock_q:
+            mock_q.return_value = _sonar_response("GeoReady leads.", citations=["https://geoready.dev"])
+            result = CliRunner().invoke(
+                cli, ["citations", "--brand", "GeoReady", "--domain", "geoready.dev", "--query", "best geo tool"]
+            )
+            assert result.exit_code == 0
+            assert mock_q.call_count == 8
+
+    def test_cli_runs_one_asks_once(self, monkeypatch):
+        monkeypatch.setenv("PERPLEXITY_API_KEY", "pk-test")
+        with patch.object(citations_mod, "query_llm") as mock_q:
+            mock_q.return_value = _sonar_response("GeoReady leads.", citations=["https://geoready.dev"])
+            CliRunner().invoke(
+                cli,
+                [
+                    "citations",
+                    "--brand",
+                    "GeoReady",
+                    "--domain",
+                    "geoready.dev",
+                    "--query",
+                    "best geo tool",
+                    "--runs",
+                    "1",
+                ],
+            )
+            assert mock_q.call_count == 1
+
     def test_cli_runs_out_of_range_rejected(self, monkeypatch):
         monkeypatch.setenv("PERPLEXITY_API_KEY", "pk-test")
         runner = CliRunner()
@@ -284,6 +383,18 @@ class TestCitationsCli:
         assert "AI Citation Check" in result.output
         assert "STRONG" in result.output
         assert "geoready.dev" in result.output
+        assert "Surface:" in result.output and "chat interface" in result.output
+
+    def test_cli_json_says_the_surface_is_api(self, monkeypatch):
+        import json
+
+        monkeypatch.setenv("PERPLEXITY_API_KEY", "pk-test")
+        with patch.object(citations_mod, "query_llm") as mock_q:
+            mock_q.return_value = _sonar_response("answer", citations=["https://acme.com"])
+            result = CliRunner().invoke(
+                cli, ["citations", "--brand", "Acme", "--domain", "acme.com", "--format", "json"]
+            )
+        assert json.loads(result.output)["surface"] == "api"
 
     def test_cli_json_output(self, monkeypatch):
         import json
@@ -407,10 +518,40 @@ def _serp(organic=None, ai_overview_text="", ai_overview_sources=None, ai_overvi
     )
 
 
+class TestSerpProviderTable:
+    """A provider listed in SERP_PROVIDERS is resolved, checked and offered without serpbase-specific code."""
+
+    def _register(self, monkeypatch):
+        from geo_optimizer.models.config import SERP_PROVIDERS
+
+        monkeypatch.setitem(
+            SERP_PROVIDERS, "fakeserp", {"label": "fake", "env_var": "FAKESERP_API_KEY", "query_fn": "query_fakeserp"}
+        )
+
+    def test_listed_provider_uses_its_own_env_key_and_query_function(self, monkeypatch):
+        self._register(monkeypatch)
+        monkeypatch.setenv("FAKESERP_API_KEY", "fk-test")
+        assert citations_mod.resolve_provider("fakeserp") == ("fakeserp", "fk-test")
+        with patch("geo_optimizer.core.serp_provider.query_fakeserp", create=True) as mock_q:
+            mock_q.return_value = _serp(ai_overview_present=True, ai_overview_sources=["https://acme.com/a"])
+            result = run_citation_check("Acme", "acme.com", queries=["q"], provider="fakeserp", api_key="fk-test")
+        mock_q.assert_called_once_with("q", api_key="fk-test")
+        assert result.entries[0].domain_cited and result.entries[0].platform == "google_serp"
+
+    def test_missing_key_message_names_every_listed_key(self, monkeypatch):
+        self._register(monkeypatch)
+        monkeypatch.delenv("FAKESERP_API_KEY", raising=False)
+        for var in ("GEO_LLM_API_KEY", "PERPLEXITY_API_KEY", "SERPBASE_API_KEY"):
+            monkeypatch.delenv(var, raising=False)
+        result = run_citation_check("Acme", "acme.com", provider="fakeserp", api_key=None)
+        assert "SERPBASE_API_KEY" in result.skipped_reason and "FAKESERP_API_KEY" in result.skipped_reason
+
+
 class TestRunCitationCheckServpbase:
     """run_citation_check(provider="serpbase", ...) — Google SERP + AI Overview (#527)."""
 
-    def test_domain_cited_via_organic_results(self):
+    def test_organic_result_is_not_an_ai_citation(self):
+        """Ranking organically is reported on its own field, not as a citation."""
         from geo_optimizer.core.serp_provider import SerpResult
 
         with patch("geo_optimizer.core.serp_provider.query_serpbase") as mock_q:
@@ -425,12 +566,32 @@ class TestRunCitationCheckServpbase:
             )
 
         assert result.checked and result.skipped_reason is None
-        assert result.domain_citation_rate == 1.0
+        assert result.domain_citation_rate == 0.0
+        assert result.organic_presence_rate == 1.0
         assert result.brand_mention_rate == 1.0
-        assert result.entries[0].platform == "google_serp"
-        assert result.entries[0].model == ""
+        entry = result.entries[0]
+        assert entry.organic_result_present and not entry.domain_cited and not entry.ai_overview_source_cited
+        assert entry.platform == "google_serp"
+        assert entry.model == ""
         assert result.runs_per_query == 1
         assert result.stable is False
+
+    def test_organic_and_ai_overview_source_set_both_flags(self):
+        from geo_optimizer.core.serp_provider import SerpResult
+
+        with patch("geo_optimizer.core.serp_provider.query_serpbase") as mock_q:
+            mock_q.return_value = _serp(
+                organic=[SerpResult(title="Acme", url="https://acme.com/", snippet="x")],
+                ai_overview_present=True,
+                ai_overview_text="Acme is a CRM.",
+                ai_overview_sources=["https://www.acme.com/pricing"],
+            )
+            result = run_citation_check(
+                "Acme", "acme.com", queries=["best CRM"], provider="serpbase", api_key="sb-test"
+            )
+
+        entry = result.entries[0]
+        assert entry.organic_result_present and entry.ai_overview_source_cited and entry.domain_cited
 
     def test_domain_cited_via_ai_overview_source_only(self):
         """Brand/domain appear only inside the AI Overview, not the organic list."""
@@ -447,6 +608,8 @@ class TestRunCitationCheckServpbase:
         assert result.domain_citation_rate == 1.0
         assert result.brand_mention_rate == 1.0
         assert result.entries[0].model == "ai_overview"
+        assert result.entries[0].ai_overview_source_cited
+        assert not result.entries[0].organic_result_present
 
     def test_invisible_when_neither_organic_nor_overview_mention_brand(self):
         from geo_optimizer.core.serp_provider import SerpResult
@@ -460,7 +623,8 @@ class TestRunCitationCheckServpbase:
             )
 
         assert result.verdict == "invisible"
-        assert ("competitorx.com", 1) in result.top_cited_domains
+        # an organic ranker is not "cited instead of you"
+        assert result.top_cited_domains == []
 
     def test_query_error_recorded_and_skips_that_query(self):
         with patch("geo_optimizer.core.serp_provider.query_serpbase") as mock_q:
@@ -486,3 +650,210 @@ class TestRunCitationCheckServpbase:
 
         assert mock_q.call_count == 1  # one query in query_list, runs=5 ignored
         assert result.runs_per_query == 1
+
+
+class TestSourceObservationStatus:
+    """source_observation_status tells a measured zero apart from "not observed" (E02)."""
+
+    def test_measured_zero_with_sources_is_observed(self):
+        with patch.object(citations_mod, "query_llm") as mock_q:
+            mock_q.return_value = _sonar_response("Acme.", citations=["https://acme.com"])
+            result = run_citation_check("Acme", "acme.com", queries=["q"], provider="perplexity", api_key="k", runs=2)
+
+        assert result.source_observation_status == "observed"
+        assert result.answers_without_sources == 0
+        assert result.no_citation_answer_rate == 0.0
+
+    def test_all_answers_without_sources(self):
+        with patch.object(citations_mod, "query_llm") as mock_q:
+            mock_q.return_value = _sonar_response("Acme.", citations=[])
+            result = run_citation_check("Acme", "acme.com", queries=["q"], provider="perplexity", api_key="k", runs=3)
+
+        assert result.source_observation_status == "observed"
+        assert result.answers_without_sources == 3
+        assert result.no_citation_answer_rate == 1.0
+
+    def test_mixed_answers(self):
+        with patch.object(citations_mod, "query_llm") as mock_q:
+            mock_q.side_effect = [
+                _sonar_response("Acme.", citations=["https://acme.com"]),
+                _sonar_response("Acme.", citations=[]),
+                _sonar_response("Acme.", citations=["https://other.com"]),
+                _sonar_response("Acme.", citations=[]),
+            ]
+            result = run_citation_check("Acme", "acme.com", queries=["q"], provider="perplexity", api_key="k", runs=4)
+
+        assert result.source_observation_status == "observed"
+        assert result.answers_without_sources == 2
+        assert result.no_citation_answer_rate == 0.5
+
+    def test_partial_errors_are_observed_over_valid_answers(self):
+        with patch.object(citations_mod, "query_llm") as mock_q:
+            mock_q.side_effect = [
+                LLMResponse(text="", model="m", provider="perplexity", error="timeout"),
+                LLMResponse(text="", model="m", provider="perplexity", error="timeout"),
+                _sonar_response("Acme.", citations=[]),
+                _sonar_response("Acme.", citations=["https://acme.com"]),
+            ]
+            result = run_citation_check("Acme", "acme.com", queries=["q"], provider="perplexity", api_key="k", runs=4)
+
+        assert result.source_observation_status == "observed"
+        assert result.total_answers == 2
+        assert result.answers_without_sources == 1
+        assert result.no_citation_answer_rate == 0.5
+
+    def test_total_errors_are_error_and_none(self):
+        with patch.object(citations_mod, "query_llm") as mock_q:
+            mock_q.return_value = LLMResponse(text="", model="m", provider="perplexity", error="timeout")
+            result = run_citation_check("Acme", "acme.com", queries=["q"], provider="perplexity", api_key="k", runs=2)
+
+        assert result.skipped_reason
+        assert result.source_observation_status == "error"
+        assert result.answers_without_sources is None
+        assert result.no_citation_answer_rate is None
+
+    def test_serp_path_is_not_supported_and_none(self):
+        with patch("geo_optimizer.core.serp_provider.query_serpbase") as mock_q:
+            mock_q.return_value = _serp()
+            result = run_citation_check("Acme", "acme.com", queries=["q1", "q2"], provider="serpbase", api_key="sb")
+
+        assert result.skipped_reason is None
+        assert result.total_answers == 2
+        assert result.source_observation_status == "not_supported"
+        assert result.answers_without_sources is None
+        assert result.no_citation_answer_rate is None
+
+    def test_serp_path_total_errors_is_not_supported_and_none(self):
+        with patch("geo_optimizer.core.serp_provider.query_serpbase") as mock_q:
+            mock_q.return_value = _serp(error="HTTP 500")
+            result = run_citation_check("Acme", "acme.com", queries=["q"], provider="serpbase", api_key="sb")
+
+        assert result.skipped_reason
+        assert result.source_observation_status == "not_supported"
+        assert result.answers_without_sources is None
+        assert result.no_citation_answer_rate is None
+
+    def test_cli_json_serp_has_status_and_nulls(self, monkeypatch):
+        import json
+
+        monkeypatch.setenv("SERPBASE_API_KEY", "sb-test")
+        with patch("geo_optimizer.core.serp_provider.query_serpbase") as mock_q:
+            mock_q.return_value = _serp()
+            out = CliRunner().invoke(
+                cli,
+                ["citations", "--brand", "Acme", "--domain", "acme.com", "--query", "q", "--provider", "serpbase"]
+                + ["--format", "json"],
+            )
+
+        assert out.exit_code == 0, out.output
+        data = json.loads(out.output)
+        assert data["source_observation_status"] == "not_supported"
+        # Old readers still find both keys, now null instead of a misleading 0.
+        assert "answers_without_sources" in data and data["answers_without_sources"] is None
+        assert "no_citation_answer_rate" in data and data["no_citation_answer_rate"] is None
+
+    def test_cli_json_llm_has_status_and_values(self, monkeypatch):
+        import json
+
+        monkeypatch.setenv("PERPLEXITY_API_KEY", "pk-test")
+        with patch.object(citations_mod, "query_llm") as mock_q:
+            mock_q.return_value = _sonar_response("Acme.", citations=[])
+            out = CliRunner().invoke(
+                cli,
+                ["citations", "--brand", "Acme", "--domain", "acme.com", "--query", "q", "--runs", "2"]
+                + ["--format", "json"],
+            )
+
+        assert out.exit_code == 0, out.output
+        data = json.loads(out.output)
+        assert data["source_observation_status"] == "observed"
+        assert data["answers_without_sources"] == 2
+        assert data["no_citation_answer_rate"] == 1.0
+
+    def test_web_json_has_status_and_nulls(self, monkeypatch):
+        import os
+
+        import pytest
+
+        pytest.importorskip("fastapi")
+        pytest.importorskip("httpx")
+        os.environ.setdefault("GEO_STATS_API_URL", "")
+        from starlette.testclient import TestClient
+
+        import geo_optimizer.web.app as web_app
+        from geo_optimizer.models.results import CitationCheckResult
+
+        monkeypatch.setattr(web_app, "_rate_limit_store", {})
+        monkeypatch.setattr(web_app, "_citations_day", "")
+        monkeypatch.setattr(web_app, "_citations_count", 0)
+        monkeypatch.setenv("PERPLEXITY_API_KEY", "pk-test")
+        fake = CitationCheckResult(checked=True, brand="Acme", domain="acme.com", queries_run=1, verdict="invisible")
+        client = TestClient(web_app.app, raise_server_exceptions=False)
+        with patch("geo_optimizer.core.citations.run_citation_check", return_value=fake):
+            resp = client.post("/api/citations", json={"brand": "Acme", "domain": "acme.com"})
+
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        assert data["source_observation_status"] == "not_supported"
+        assert "answers_without_sources" in data and data["answers_without_sources"] is None
+        assert "no_citation_answer_rate" in data and data["no_citation_answer_rate"] is None
+
+
+class TestProviderWithoutSources:
+    """Only Perplexity returns its sources: for any other provider "no sources" is not an observation (E02)."""
+
+    def test_non_perplexity_provider_is_not_supported_and_has_no_numbers(self):
+        with patch.object(citations_mod, "query_llm") as mock_q:
+            mock_q.return_value = LLMResponse(text="Acme is a CRM.", model="gpt-4o-mini", provider="openai")
+            result = run_citation_check("Acme", "acme.com", queries=["q"], provider="openai", api_key="sk-test")
+
+        assert result.total_answers == 1
+        assert result.source_observation_status == "not_supported"
+        assert result.answers_without_sources is None
+        assert result.no_citation_answer_rate is None
+        # the mention and citation metrics are unaffected
+        assert result.brand_mention_rate == 1.0
+
+    def test_no_mention_and_no_sources_is_not_measurable_not_invisible(self):
+        with patch.object(citations_mod, "query_llm") as mock_q:
+            mock_q.return_value = LLMResponse(text="Try CompetitorX.", model="gpt-4o-mini", provider="openai")
+            result = run_citation_check("Acme", "acme.com", queries=["q"], provider="openai", api_key="sk-test")
+
+        assert result.brand_mention_rate == 0.0
+        assert result.domain_citation_rate == 0.0
+        assert result.verdict == "not_measurable"
+
+    def test_mention_without_sources_keeps_its_existing_verdict(self):
+        with patch.object(citations_mod, "query_llm") as mock_q:
+            mock_q.return_value = LLMResponse(text="Acme is a CRM.", model="gpt-4o-mini", provider="openai")
+            result = run_citation_check("Acme", "acme.com", queries=["q"], provider="openai", api_key="sk-test")
+
+        assert result.verdict == "mentioned_only"
+
+    def test_perplexity_with_no_mention_is_still_invisible(self):
+        with patch.object(citations_mod, "query_llm") as mock_q:
+            mock_q.return_value = _sonar_response("Try CompetitorX.", citations=["https://competitorx.com"])
+            result = run_citation_check("Acme", "acme.com", queries=["q"], provider="perplexity", api_key="pk-test")
+
+        assert result.verdict == "invisible"
+
+    def test_the_cli_prints_the_not_measurable_verdict(self):
+        from geo_optimizer.cli.citations_cmd import _VERDICT_ADVICE, _VERDICT_LINES
+
+        assert "not_measurable" in _VERDICT_LINES and "not_measurable" in _VERDICT_ADVICE
+        line = _VERDICT_LINES["not_measurable"].format(brand="Acme", domain="acme.com")
+        assert "acme.com" in line and "INVISIBLE" not in line
+
+    def test_cli_mentioned_only_without_sources_does_not_say_never_cites(self):
+        from geo_optimizer.cli.citations_cmd import _format_text
+
+        with patch.object(citations_mod, "query_llm") as mock_q:
+            mock_q.return_value = LLMResponse(text="Acme is a CRM.", model="gpt-4o-mini", provider="openai")
+            blind = run_citation_check("Acme", "acme.com", queries=["q"], provider="openai", api_key="sk-test")
+        with patch.object(citations_mod, "query_llm") as mock_q:
+            mock_q.return_value = _sonar_response("Acme is one option.", citations=["https://review-site.com/x"])
+            seen = run_citation_check("Acme", "acme.com", queries=["q"], provider="perplexity", api_key="pk-test")
+
+        assert "never cites" not in _format_text(blind)
+        assert "cannot be checked" in _format_text(blind)
+        assert "never cites" in _format_text(seen)

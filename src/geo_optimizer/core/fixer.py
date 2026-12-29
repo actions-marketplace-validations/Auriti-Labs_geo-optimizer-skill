@@ -17,12 +17,31 @@ import copy
 import html as html_lib
 import json
 import logging
+from datetime import datetime, timezone
 from urllib.parse import urlparse
 
 from geo_optimizer.models.config import AI_BOTS, SAMEAS_AUTHORITATIVE_DOMAINS, SCHEMA_TEMPLATES
 from geo_optimizer.models.results import AuditResult, FixItem, FixPlan
 
 logger = logging.getLogger(__name__)
+
+
+def _example_faq_pairs(result: AuditResult, base_url: str, site_name: str) -> list[tuple[str, str]]:
+    """Example Q&A pairs shared by the FAQPage schema and /ai/faq.json fixes.
+
+    Written in English like the rest of the generated files. The contact answer
+    links the homepage rather than guessing a contact page path.
+    """
+    return [
+        (
+            f"What is {site_name}?",
+            result.meta.description_text or f"A website about {site_name}.",
+        ),
+        (
+            f"How can I contact {site_name}?",
+            f"Visit {base_url} to find contact details.",
+        ),
+    ]
 
 
 def generate_robots_fix(result: AuditResult, base_url: str, project_config=None) -> FixItem | None:
@@ -193,29 +212,16 @@ def generate_schema_fix(result: AuditResult, base_url: str) -> list[FixItem]:
         )
 
     # FAQPage schema — generate example FAQ structure if missing (#fix-faq-schema)
-    if not result.schema.has_faq:
-        faq_schema = {
-            "@context": "https://schema.org",
-            "@type": "FAQPage",
-            "mainEntity": [
-                {
-                    "@type": "Question",
-                    "name": f"Cos'è {site_name}?",
-                    "acceptedAnswer": {
-                        "@type": "Answer",
-                        "text": result.meta.description_text or f"Descrizione di {site_name}.",
-                    },
-                },
-                {
-                    "@type": "Question",
-                    "name": f"Come contattare {site_name}?",
-                    "acceptedAnswer": {
-                        "@type": "Answer",
-                        "text": f"Visita la pagina contatti su {base_url}/contatti",
-                    },
-                },
-            ],
-        }
+    if not result.schema.has_faq and (result.score_version < 4 or result.schema.has_visible_faq):
+        faq_schema = copy.deepcopy(SCHEMA_TEMPLATES["faq"])
+        faq_schema["mainEntity"] = [
+            {
+                "@type": "Question",
+                "name": question,
+                "acceptedAnswer": {"@type": "Answer", "text": answer},
+            }
+            for question, answer in _example_faq_pairs(result, base_url, site_name)
+        ]
         fixes.append(
             FixItem(
                 category="schema",
@@ -326,7 +332,7 @@ def generate_ai_discovery_fix(result: AuditResult, base_url: str) -> list[FixIte
             "name": result.meta.title_text or site_name,
             "description": result.meta.description_text or f"Website {site_name}",
             "url": base_url,
-            "lastModified": "{{ISO_DATE}}",
+            "lastModified": datetime.now(timezone.utc).date().isoformat(),
         }
         fixes.append(
             FixItem(
@@ -342,14 +348,8 @@ def generate_ai_discovery_fix(result: AuditResult, base_url: str) -> list[FixIte
     if not result.ai_discovery.has_faq:
         faq_data = {
             "faqs": [
-                {
-                    "question": f"What is {site_name}?",
-                    "answer": result.meta.description_text or f"A website about {site_name}.",
-                },
-                {
-                    "question": f"How can I use {site_name}?",
-                    "answer": f"Visit {base_url} to get started.",
-                },
+                {"question": question, "answer": answer}
+                for question, answer in _example_faq_pairs(result, base_url, site_name)
             ]
         }
         fixes.append(
@@ -445,18 +445,15 @@ def _estimate_score_after(result: AuditResult, fixes: list[FixItem]) -> int:
     robots_partial = ROBOTS_PARTIAL_BY_VERSION[result.score_version]
 
     if "robots" in categories_fixed:
-        # Delta = maximum possible - current (fix #187, #203: inline to avoid core→cli import)
-        max_robots = scoring["robots_found"] + scoring["robots_citation_ok"]
-        current_robots = 0
-        if result.robots.found:
-            current_robots = scoring["robots_found"]
-            if result.robots.citation_bots_ok:
-                current_robots += (
-                    scoring["robots_citation_ok"] if result.robots.citation_bots_explicit else robots_partial
-                )
-            elif result.robots.bots_allowed:
-                current_robots += robots_partial
-        bonus += max_robots - current_robots
+        # Delta = maximum possible - current, from the same scorer the audit uses (fix #187)
+        from geo_optimizer.core.scoring import _score_robots
+        from geo_optimizer.models.config import CATEGORY_MAX_BY_VERSION
+
+        bonus += max(
+            0,
+            CATEGORY_MAX_BY_VERSION[result.score_version]["robots"]
+            - _score_robots(result.robots, scoring, robots_partial),
+        )
 
     if "llms" in categories_fixed and not result.llms.found:
         # Fix #420: include all llms SCORING keys (was missing blockquote, depth, full)
@@ -473,7 +470,7 @@ def _estimate_score_after(result: AuditResult, fixes: list[FixItem]) -> int:
     if "schema" in categories_fixed:
         if not result.schema.has_website:
             bonus += scoring["schema_website"]
-        if not result.schema.has_faq:
+        if not result.schema.has_faq and (result.score_version < 4 or result.schema.has_visible_faq):
             bonus += scoring["schema_faq"]
 
     if "meta" in categories_fixed:
@@ -516,6 +513,7 @@ def run_all_fixes(
     audit_result: AuditResult | None = None,
     only: set[str] | None = None,
     project_config=None,
+    load_plugins: bool = True,
 ) -> FixPlan:
     """Orchestrator: runs audit if needed, generates all fixes.
 
@@ -524,6 +522,8 @@ def run_all_fixes(
         audit_result: Pre-computed AuditResult (avoids double audit).
         only: Set of categories to generate (e.g. {"robots", "llms"}).
               If None, generates all applicable fixes.
+        load_plugins: Whether the audit run here loads third-party check plugins. Ignored when
+              ``audit_result`` is given. Server entry points pass ``server_plugins_enabled()``.
 
     Returns:
         FixPlan with all generated fixes and estimated score.
@@ -531,7 +531,7 @@ def run_all_fixes(
     if audit_result is None:
         from geo_optimizer.core.audit import run_full_audit
 
-        audit_result = run_full_audit(url)
+        audit_result = run_full_audit(url, load_plugins=load_plugins)
 
     # Normalize URL
     base_url = audit_result.url

@@ -39,6 +39,9 @@ from urllib.parse import urlparse
 
 from mcp.server.fastmcp import FastMCP
 
+from geo_optimizer.core.registry import server_plugins_enabled
+from geo_optimizer.models.config import DEFAULT_SCORE_VERSION
+
 logger = logging.getLogger(__name__)
 
 mcp = FastMCP("geo-optimizer")
@@ -61,22 +64,71 @@ def _normalize_url(url: str) -> str:
     return normalize_url_scheme(url).rstrip("/")
 
 
+def _normalize_terminal_error(err: str | None) -> str | None:
+    """Normalize raw error message into a fixed terminal_error code (#557).
+
+    Returns one of: 'timeout', 'connection_failed', 'http_error', 'too_large',
+    'unsafe_url', 'invalid_argument', 'internal', or None if no error.
+    """
+    if not err:
+        return None
+    err_lower = err.lower()
+    # Branch order matters: "unsafe"/"ssrf" before "http"/"redirect", and "http" before "invalid" (#557).
+    if "unsafe" in err_lower or "ssrf" in err_lower:
+        return "unsafe_url"
+    if "timeout" in err_lower:
+        return "timeout"
+    if "connection" in err_lower:
+        return "connection_failed"
+    if "too large" in err_lower or "max_size" in err_lower:
+        return "too_large"
+    if "http" in err_lower or "redirect" in err_lower:
+        return "http_error"
+    if "invalid" in err_lower or "argument" in err_lower or "score_version" in err_lower:
+        return "invalid_argument"
+    return "internal"
+
+
+def _sanitize_attempts(raw: object) -> int:
+    """Clamp observed receipt attempts to an integer in the range 1..16 (#557)."""
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        return 1
+    return max(1, min(16, raw))
+
+
 # ─── Tool 1: geo_audit ───────────────────────────────────────────────────────
 
 
 @mcp.tool()
-def geo_audit(url: str, score_version: int = 2) -> str:
+def geo_audit(url: str, score_version: int = DEFAULT_SCORE_VERSION, include_receipt: bool = False) -> str:
     """Run a complete GEO audit on a website.
 
-    Uses rubric v2 by default (Google AI readiness) and supports rubric v1
-    for legacy comparisons. Rubric v2 analyzes Google AI Search readiness,
+    Uses rubric v5 by default (v2 plus robots as access, schema by page type and
+    a strict schema visibility check) and supports v1 to v6. Rubric v2 analyzes Google AI Search readiness,
     robots.txt, JSON-LD schema, content, brand and entity signals, SEO meta
     tags, llms.txt, technical signals, and AI discovery endpoints.
     Returns score 0-100 with details and recommendations.
 
     Args:
         url: URL of the site to audit (e.g. https://example.com)
-        score_version: Scoring rubric version: 2 (default) or 1 (legacy).
+        score_version: Scoring rubric version: 5 (default; v4 plus robots judged on the page and a stricter schema visibility check), 2 (the default until 4.26.0), 3 (robots.txt scored as access), 4 (v3 plus schema by page type), 6 (v5 plus an access gate that caps the score of a page AI crawlers cannot read) or 1 (legacy).
+        include_receipt: Optional boolean flag to attach an execution receipt
+            with completed stages and telemetry metrics (default False).
+            When enabled, receipt.terminal_error is one of: 'timeout',
+            'connection_failed', 'http_error', 'too_large', 'unsafe_url',
+            'invalid_argument', 'internal', or None on success.
+            stages_failed may include a fetch stage when auxiliary files (such as
+            robots.txt, llms.txt, or AI discovery endpoints) could not be fetched
+            (listed in failed_fetches), while terminal_error remains None and the
+            audit score is returned.
+            The receipt also includes 'attempts', representing the observed
+            HTTP attempts made for the main page (homepage) request on the
+            sync path (transient retries and status retries; the async path
+            always reports 1). The value is the highest attempt count reached
+            on any single hop, not the total number of requests: each redirect
+            hop starts a new session, so redirects are not counted. It is 1
+            when the request is rejected before any HTTP call (unsafe URL, DNS
+            failure) or served from the cache.
     """
     from geo_optimizer.utils.validators import validate_public_url
 
@@ -85,21 +137,110 @@ def geo_audit(url: str, score_version: int = 2) -> str:
     # Anti-SSRF validation
     safe, reason = validate_public_url(url)
     if not safe:
-        return json.dumps({"error": f"Unsafe URL: {reason}", "url": url})
-    from geo_optimizer.models.config import CATEGORY_MAX_BY_VERSION
+        err_payload = {"error": f"Unsafe URL: {reason}", "url": url}
+        if include_receipt:
+            err_payload["receipt"] = {
+                "url": url,
+                "stages_completed": [],
+                "stages_failed": ["validate_url"],
+                "attempts": 1,
+                "terminal_error": "unsafe_url",
+            }
+        return json.dumps(err_payload)
+    from geo_optimizer.models.config import AUDIT_STEPS, CATEGORY_MAX_BY_VERSION
 
     if isinstance(score_version, bool) or score_version not in CATEGORY_MAX_BY_VERSION:
-        return json.dumps({"error": "score_version must be 1 or 2", "url": url})
+        err_payload = {"error": "score_version must be 1, 2, 3, 4, 5 or 6", "url": url}
+        if include_receipt:
+            err_payload["receipt"] = {
+                "url": url,
+                "stages_completed": [],
+                "stages_failed": ["validate_score_version"],
+                "attempts": 1,
+                "terminal_error": "invalid_argument",
+            }
+        return json.dumps(err_payload)
 
+    # run_full_audit calls on_step when a stage starts, not when it ends
+    stages_started: list[str] = []
+
+    def on_step(stage: str) -> None:
+        stages_started.append(stage)
+
+    def split_failed() -> tuple[list[str], list[str]]:
+        # The stage that failed is the last one started; a failure before any
+        # stage started is attributed to the first one.
+        if not stages_started:
+            return [], [AUDIT_STEPS[0]]
+        return stages_started[:-1], [stages_started[-1]]
+
+    get_audit_telemetry_fn = None
+    reset_audit_telemetry_fn = None
     try:
-        from geo_optimizer.core.audit import run_full_audit
+        from geo_optimizer.core.audit import get_audit_telemetry, reset_audit_telemetry, run_full_audit
 
-        result = run_full_audit(url, score_version=score_version)
-        return _to_json(result)
+        get_audit_telemetry_fn = get_audit_telemetry
+        reset_audit_telemetry_fn = reset_audit_telemetry
+        if include_receipt:
+            reset_audit_telemetry()
+
+        result = run_full_audit(
+            url,
+            score_version=score_version,
+            on_step=on_step if include_receipt else None,
+            load_plugins=server_plugins_enabled(),
+        )
+        if not include_receipt:
+            return _to_json(result)
+
+        telemetry = get_audit_telemetry()
+        failed_fetches = list(telemetry.get("fetch_errors", []))
+        attempts = _sanitize_attempts(telemetry.get("attempts", 1))
+
+        # An unreachable homepage or an HTTP error ends the audit early with
+        # result.error set instead of raising.
+        raw_error = getattr(result, "error", None)
+        terminal_error = _normalize_terminal_error(raw_error)
+        if terminal_error:
+            completed, failed = split_failed()
+        else:
+            completed = list(stages_started)
+            failed = []
+            if failed_fetches:
+                fetch_stage = AUDIT_STEPS[0]
+                if fetch_stage in completed:
+                    completed.remove(fetch_stage)
+                if fetch_stage not in failed:
+                    failed.append(fetch_stage)
+        data = asdict(result) if hasattr(result, "__dataclass_fields__") else dict(result)
+        data["receipt"] = {
+            "url": url,
+            "stages_completed": completed,
+            "stages_failed": failed,
+            "failed_fetches": failed_fetches,
+            "attempts": attempts,
+            "duration_ms": getattr(result, "audit_duration_ms", 0),
+            "terminal_error": terminal_error,
+        }
+        return json.dumps(data, indent=2, ensure_ascii=False, default=str)
     except Exception as e:
         # Fix #314: do not expose str(e) to the client — log internally
         logger.error("Error in geo_audit for %s: %s", url, e)
-        return json.dumps({"error": "Internal error during operation", "url": url})
+        err_payload = {"error": "Internal error during operation", "url": url}
+        if include_receipt:
+            telemetry = get_audit_telemetry_fn() if get_audit_telemetry_fn is not None else {}
+            completed, failed = split_failed()
+            err_payload["receipt"] = {
+                "url": url,
+                "stages_completed": completed,
+                "stages_failed": failed,
+                "attempts": _sanitize_attempts(telemetry.get("attempts", 1)),
+                "terminal_error": "internal",
+            }
+        return json.dumps(err_payload)
+    finally:
+        if include_receipt and reset_audit_telemetry_fn is not None:
+            reset_audit_telemetry_fn()
 
 
 # ─── Tool 2: geo_fix ─────────────────────────────────────────────────────────
@@ -142,7 +283,7 @@ def geo_fix(url: str, only: str = "") -> str:
     try:
         from geo_optimizer.core.fixer import run_all_fixes
 
-        plan = run_all_fixes(url=url, only=only_set)
+        plan = run_all_fixes(url=url, only=only_set, load_plugins=server_plugins_enabled())
         return _to_json(plan)
     except Exception as e:
         # Fix #314: do not expose str(e) to the client — log internally
@@ -313,7 +454,7 @@ def geo_compare(urls: str) -> str:
         try:
             from geo_optimizer.core.audit import run_full_audit
 
-            result = run_full_audit(u)
+            result = run_full_audit(u, load_plugins=server_plugins_enabled())
             results.append(
                 {
                     "url": u,
@@ -358,7 +499,7 @@ def geo_gap_analysis(url1: str, url2: str) -> str:
     try:
         from geo_optimizer.core.gap_analysis import run_gap_analysis
 
-        result = run_gap_analysis(normalized[0], normalized[1])
+        result = run_gap_analysis(normalized[0], normalized[1], load_plugins=server_plugins_enabled())
         return _to_json(result)
     except Exception as e:
         logger.error("Error in geo_gap_analysis for %s vs %s: %s", normalized[0], normalized[1], e)
@@ -487,7 +628,7 @@ def geo_trust_score(url: str) -> str:
     try:
         from geo_optimizer.core.audit import run_full_audit
 
-        result = run_full_audit(url, use_cache=True)
+        result = run_full_audit(url, use_cache=True, load_plugins=server_plugins_enabled())
         ts = result.trust_stack
         return json.dumps(
             {
@@ -519,8 +660,13 @@ def geo_trust_score(url: str) -> str:
 def geo_negative_signals(url: str) -> str:
     """Check negative signals that reduce AI citation probability.
 
-    Detects: CTA overload, popups, thin content, broken links, keyword stuffing,
-    missing author, high boilerplate, mixed signals. Severity: clean/low/medium/high.
+    Detects: CTA overload, popups, thin content, empty/placeholder links, keyword
+    stuffing, missing author, high boilerplate, mixed signals. Severity:
+    clean/low/medium/high.
+
+    Link targets are NOT fetched here: ``empty_links_count`` counts hrefs that
+    point nowhere in the markup, and ``broken_links_count`` stays null (not
+    verified). Use ``geo audit --check-links`` to verify internal link targets.
 
     Args:
         url: URL to check (e.g. https://example.com)
@@ -535,7 +681,7 @@ def geo_negative_signals(url: str) -> str:
     try:
         from geo_optimizer.core.audit import run_full_audit
 
-        result = run_full_audit(url, use_cache=True)
+        result = run_full_audit(url, use_cache=True, load_plugins=server_plugins_enabled())
         return _to_json(result.negative_signals)
     except Exception as e:
         logger.error("Error in geo_negative_signals for %s: %s", url, e)

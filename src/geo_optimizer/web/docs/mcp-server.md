@@ -12,7 +12,7 @@ Install with the `mcp` extra:
 pip install geo-optimizer-skill[mcp]
 ```
 
-This installs the `geo-mcp` entry point alongside the `mcp` Python SDK (1.x). The MCP server requires Python 3.10 or later; on Python 3.9 the extra installs nothing.
+This installs the `geo-mcp` entry point alongside the `mcp` Python SDK (1.x). The MCP server requires Python 3.10 or later, as does this distribution (`requires-python = ">=3.10"`); on Python 3.9 pip rejects this release or selects an older compatible release rather than silently skipping the extra.
 
 ---
 
@@ -59,15 +59,19 @@ python -m geo_optimizer.mcp.server
 
 ---
 
-## Tools (10)
+## Tools (12)
 
 ### 1. `geo_audit`
 
-Run a complete GEO audit on a website. Analyzes 7 areas: robots.txt, llms.txt, JSON-LD schema, SEO meta tags, content quality, signals, and AI discovery. Returns a score 0–100 with detailed breakdown and recommendations.
+Run a complete GEO audit on a website. Analyzes nine categories: Google AI readiness, robots.txt, JSON-LD schema, content, brand and entity signals, SEO meta tags, llms.txt, technical signals, and AI discovery. Returns a score 0–100 with detailed breakdown and recommendations. It scores technical readiness from the page and its files; it does not query ChatGPT, Perplexity or any other AI engine, so it says nothing about whether the site is cited.
 
 | Argument | Type | Required | Description |
 |----------|------|----------|-------------|
 | `url` | string | yes | URL of the site to audit |
+| `score_version` | integer | no | Rubric version, 1 to 6. Default 5. Scores from different versions are not comparable |
+| `include_receipt` | boolean | no | Attach an execution receipt with the completed stages. Default false |
+
+When `include_receipt` is `true`, the response attaches a `receipt` object with `url`, `stages_completed`, `stages_failed`, `failed_fetches`, `attempts`, `duration_ms`, and `terminal_error`. `attempts` is an integer in `1..16` reporting the highest observed HTTP attempt count reached on any single hop of the homepage request on the sync path (transient retries and status retries; redirects are not counted, the async path always reports `1`, and requests rejected before any HTTP call or served from the cache report `1`).
 
 **Example output (abbreviated):**
 
@@ -76,7 +80,7 @@ Run a complete GEO audit on a website. Analyzes 7 areas: robots.txt, llms.txt, J
   "url": "https://example.com",
   "score": 72,
   "band": "good",
-  "score_version": 2,
+  "score_version": 5,
   "score_max": {
     "google_ai": 20,
     "robots": 14,
@@ -104,7 +108,7 @@ Run a complete GEO audit on a website. Analyzes 7 areas: robots.txt, llms.txt, J
     "checks": []
   },
   "recommendations": [
-    "Add llms-full.txt for comprehensive AI indexing",
+    "Add an optional llms-full.txt for compatible tools",
     "Add FAQPage schema for better AI extraction"
   ]
 }
@@ -300,7 +304,7 @@ Check which AI bots can access a website via robots.txt. Returns per-bot status 
   "citation_bots_ok": true,
   "bots": {
     "OAI-SearchBot": { "description": "OpenAI (ChatGPT search citations)", "status": "allowed", "tier": "search" },
-    "ClaudeBot": { "description": "Anthropic (Claude citations)", "status": "allowed", "tier": "search" },
+    "Claude-SearchBot": { "description": "Anthropic (Claude search citations)", "status": "allowed", "tier": "search" },
     "GPTBot": { "description": "OpenAI (ChatGPT training)", "status": "blocked", "tier": "training" }
   },
   "summary": { "allowed": 20, "blocked": 2, "missing": 2 }
@@ -329,6 +333,8 @@ Return the Trust Stack Score for a website. Aggregates five trust layers: techni
 ### 11. `geo_negative_signals`
 
 Check negative signals that reduce AI citation probability. Detects CTA overload, thin content, keyword stuffing, mixed signals, and other anti-citation patterns.
+
+Link targets are not fetched by this tool: `empty_links_count` counts hrefs that point nowhere in the markup (`href=""`, `#`, `javascript:void(0)`), while `broken_links_count` stays `null` (not verified). Use `geo audit --check-links` to verify internal link targets.
 
 | Argument | Type | Required | Description |
 |----------|------|----------|-------------|
@@ -425,4 +431,6 @@ Claude will call the `geo_audit` tool, parse the results, and give you prioritiz
 
 ## Security
 
-All URL inputs are validated against SSRF attacks before making any HTTP requests. Private IPs, localhost, and internal network addresses are rejected. HTTP response size is capped at 10 MB.
+All URL inputs are validated against SSRF attacks before making any HTTP requests. Private IPs, localhost, and internal network addresses are rejected. HTTP response size is capped at 10 MB, and each fetch stops after a total time limit of 60 seconds.
+
+Third-party checks installed through the `geo_optimizer.checks` entry point do not load in the MCP server. Set `GEO_ENABLE_PLUGINS=1` in the server's environment to load them; `GEO_NO_PLUGINS=1` still wins if both are set. The `geo` CLI and the Python API keep loading plugins by default.

@@ -110,7 +110,7 @@ Use whichever returns `200 OK` as the `--sitemap` value.
 **Cause A:** The bot entry has a comment on the same line, which is invalid `robots.txt` syntax.
 
 ```diff
-- User-agent: ClaudeBot  # Anthropic citation bot
+- User-agent: ClaudeBot  # Anthropic training crawler
 + User-agent: ClaudeBot
 + Allow: /
 ```
@@ -294,4 +294,4 @@ pip install geo-optimizer-skill
 geo audit --url https://yoursite.com
 ```
 
-WSL2 gives you a full Linux environment. Python 3.9+ is included by default in Ubuntu 22.04+.
+WSL2 gives you a full Linux environment. Python 3.10+ is included by default in Ubuntu 22.04+.

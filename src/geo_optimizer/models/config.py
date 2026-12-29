@@ -68,6 +68,13 @@ MAX_SUB_SITEMAPS: int = 10
 # Total URL limit extracted from all sitemaps — fix #124 (sitemap bomb)
 MAX_TOTAL_URLS: int = 10_000
 
+# ─── JSON contract ───────────────────────────────────────────────────────────
+
+# Version of the audit JSON contract (docs/json-contract.md). One value for both the web API
+# (`POST|GET /api/audit`) and `geo audit --format json`: bump it only for a breaking change,
+# additive keys keep the current version.
+JSON_SCHEMA_VERSION: int = 1
+
 # ─── Local history / tracking ────────────────────────────────────────────────
 
 # Performance budget: warn if a single-page audit exceeds this threshold (#290)
@@ -216,6 +223,22 @@ BOT_TIERS = {
 # that happen to share a vendor. ClaudeBot is training-only per Anthropic's
 # current docs, so it is excluded here even though it is Anthropic's bot).
 CITATION_BOTS = {"OAI-SearchBot", "Claude-SearchBot", "PerplexityBot", "Googlebot", "Applebot"}
+
+# User-triggered agent fetchers: fetch a page on behalf of a person through an AI agent. Google documents
+# (user-triggered fetchers, checked 2026-12-16) that Google-Agent acts for AI agents hosted on Google
+# infrastructure, that fetchers started by a user generally ignore robots.txt, and its user agent can be
+# forged. They are therefore recognised in server logs (`geo logs`) only: NOT in AI_BOTS, so they are not
+# graded against robots.txt, never reach CITATION_BOTS or the robots score, and `geo fix` writes no rule for them.
+AGENT_FETCHERS = {
+    "Google-Agent": "Google (user-triggered fetcher for AI agents hosted on Google infrastructure)",
+}
+# Value of BotStats.kind for the bots above
+AGENT_FETCHER_KIND = "user_triggered_agent"
+# Said wherever such a fetcher is reported
+AGENT_FETCHER_ROBOTS_NOTE = (
+    "Google documents that user-triggered fetchers generally ignore robots.txt, and the user agent can be "
+    "forged: a robots.txt rule is not a control for this traffic."
+)
 
 # Human-readable bot labels for user-facing recommendation messages
 ROBOTS_KEY_BOTS_DISPLAY: str = "GPTBot, ClaudeBot, PerplexityBot"
@@ -732,12 +755,69 @@ RECOMMENDATION_BLOCKERS_CATEGORY = "blockers"
 # the page.
 RECOMMENDATION_OTHER_CATEGORY = "other"
 
-SCORING_BY_VERSION = {1: SCORING, 2: SCORING_V2}
-CATEGORY_MAX_BY_VERSION = {1: CATEGORY_MAX, 2: CATEGORY_MAX_V2}
-ROBOTS_PARTIAL_BY_VERSION = {1: ROBOTS_PARTIAL_SCORE, 2: ROBOTS_PARTIAL_SCORE_V2}
-DEFAULT_SCORE_VERSION = 2
+# Rubric v3 (opt-in with --score-version 3; v2 was the default until 4.26.0). Only the robots category
+# changes: it scores access, not the presence of a file. A missing robots.txt (the protocol
+# lets crawlers fetch everything) and a wildcard Allow are worth the same as an explicit
+# permission, so the category is full unless AI bots are actually restricted. A file that
+# allows only some bots keeps a partial score; a file that allows none scores 0 (v2 gave 3
+# points just for the file existing). Every other weight is v2's.
+SCORING_V3 = {
+    **SCORING_V2,
+    "robots_found": 0,
+    "robots_citation_ok": 14,
+    "robots_absent_ok": 14,  # no robots.txt: nothing restricts the crawlers
+    "robots_wildcard_full": 1,  # wildcard-only permission counts as full, not partial
+}
+ROBOTS_PARTIAL_SCORE_V3 = 11
+CATEGORY_MAX_V3 = dict(CATEGORY_MAX_V2)
+
+# Rubric v4 (opt-in with --score-version 4; v2 was the default until 4.26.0): v3's robots rules plus
+# schema points that apply only where they make sense. FAQPage counts only on a page that
+# shows questions and answers, Article only on a page that is an article (Article markup,
+# or og:type article). The points of a feature that does not apply leave the denominator and
+# the category is rescaled to its 14 points, so a homepage is not asked to add FAQ or
+# Article markup it has no content for.
+SCORING_V4 = {**SCORING_V3, "schema_applicability": 1}
+CATEGORY_MAX_V4 = dict(CATEGORY_MAX_V2)
+
+# Rubric v5 (the default since 4.27.0; v2 until 4.26.0): v4 plus two checks that follow the page
+# instead of the site. The robots check judges every bot on the audited page (longest match, RFC 9309
+# wildcards `*` and `$`), not on the root alone. The schema visibility point is given only when every
+# checkable schema is visible: names and headlines, each FAQPage question, each product price.
+SCORING_V5 = {**SCORING_V4, "schema_visible_strict": 1}
+CATEGORY_MAX_V5 = dict(CATEGORY_MAX_V2)
+
+# Rubric v6 (opt-in with --score-version 6; the default is v5): v5's weights, plus an access gate. A page that AI
+# crawlers cannot read does not earn a Good or Excellent band however well its markup is written: when the gate
+# is BLOCKED the score is capped at ACCESS_GATE_SCORE_CAP, the top of the Foundation band. The gate reads signals
+# the audit already has; it adds no request.
+SCORING_V6 = dict(SCORING_V5)
+CATEGORY_MAX_V6 = dict(CATEGORY_MAX_V2)
+ACCESS_GATE_SCORE_CAP: int = 67
+
+SCORING_BY_VERSION = {1: SCORING, 2: SCORING_V2, 3: SCORING_V3, 4: SCORING_V4, 5: SCORING_V5, 6: SCORING_V6}
+CATEGORY_MAX_BY_VERSION = {
+    1: CATEGORY_MAX,
+    2: CATEGORY_MAX_V2,
+    3: CATEGORY_MAX_V3,
+    4: CATEGORY_MAX_V4,
+    5: CATEGORY_MAX_V5,
+    6: CATEGORY_MAX_V6,
+}
+ROBOTS_PARTIAL_BY_VERSION = {
+    1: ROBOTS_PARTIAL_SCORE,
+    2: ROBOTS_PARTIAL_SCORE_V2,
+    3: ROBOTS_PARTIAL_SCORE_V3,
+    4: ROBOTS_PARTIAL_SCORE_V3,
+    5: ROBOTS_PARTIAL_SCORE_V3,
+    6: ROBOTS_PARTIAL_SCORE_V3,
+}
+DEFAULT_SCORE_VERSION = 5
 
 # ─── Google AI readiness (rubric v2) ─────────────────────────────────────────
+# Informational check (0 points, #714): an Article author that is a Person with a name and a sameAs profile URL.
+GOOGLE_AI_AUTHOR_ENTITY_ID = "G-AUTHOR-ENTITY"
+GOOGLE_AI_AUTHOR_ENTITY_LABEL = "An author entity with a profile link is present"
 # Fonti ufficiali per ogni check G-*: mostrate in report, SARIF helpUri e skill.
 GOOGLE_DOC_URLS = {
     "G-INDEX": "https://developers.google.com/search/docs/essentials/technical",
@@ -745,6 +825,7 @@ GOOGLE_DOC_URLS = {
     "G-CANONICAL": "https://developers.google.com/search/docs/crawling-indexing/consolidate-duplicate-urls",
     "G-DATES": "https://developers.google.com/search/docs/appearance/publication-dates",
     "G-BYLINE": "https://developers.google.com/search/docs/fundamentals/creating-helpful-content",
+    GOOGLE_AI_AUTHOR_ENTITY_ID: "https://developers.google.com/search/docs/appearance/structured-data/article",
     "G-LINKS": "https://developers.google.com/search/docs/crawling-indexing/javascript/javascript-seo-basics",
     "G-VIEWPORT": "https://developers.google.com/search/docs/appearance/page-experience",
     "G-SITEMAP": "https://developers.google.com/search/docs/crawling-indexing/sitemaps/build-sitemap",
@@ -758,6 +839,7 @@ GOOGLE_AI_POINTS = {
     "G-CANONICAL": 3,
     "G-DATES": 2,
     "G-BYLINE": 2,
+    GOOGLE_AI_AUTHOR_ENTITY_ID: 0,
     "G-LINKS": 1,
     "G-VIEWPORT": 1,
     "G-SITEMAP": 1,
@@ -766,6 +848,42 @@ GOOGLE_AI_POINTS = {
 GOOGLE_AI_SNIPPET_MIN = 50  # max-snippet sotto questa soglia = estratto inutilizzabile
 DATA_NOSNIPPET_FAIL_RATIO = 0.5
 DATA_NOSNIPPET_WARN_RATIO = 0.1
+
+# Bing AI preferences advisory. Informational only: never scored, never a ReadinessCheck.
+# Source: Bing Webmaster blog, 2026-10-30, and the official "New AI Preferences" FAQ. Microsoft introduces page-level
+# `ai-training` / `ai-grounding` preferences (meta Bingbot or X-Robots-Tag "Bingbot: ...") and a robots.txt group
+# for training, and replaces NoArchive/NoCache for those two uses. Allow is the default. There is no sitewide
+# grounding rule in robots.txt. The stop date below is the published one; the wording of the notes claims nothing more.
+BING_AI_PREFERENCES_SOURCE = "Bing Webmaster blog 2026-10-30"
+BING_LEGACY_CONTROLS_STOP_DATE = "2027-03-01"  # NoArchive/NoCache no longer read for training/grounding after this
+
+LEGACY_CACHE_DIRECTIVES = ("noarchive", "nocache")  # legacy Bing controls
+LEGACY_CACHE_META_NAMES = ("robots", "bingbot")  # meta name= values Bing reads for them (the generic name or "bingbot")
+LEGACY_CACHE_HEADER_BOTS = ("bingbot",)  # "ua: directive" X-Robots-Tag prefixes read for them
+
+AI_PREFERENCE_TRAINING = "ai-training"
+AI_PREFERENCE_GROUNDING = "ai-grounding"
+# Accepted values, least to most restrictive. Anything else is ignored rather than guessed.
+AI_PREFERENCE_VALUES = {
+    AI_PREFERENCE_TRAINING: ("allow", "disallow"),
+    AI_PREFERENCE_GROUNDING: ("allow", "disallow", "disallowextended"),
+}
+AI_PREFERENCE_META_NAMES = ("robots", "bingbot")  # meta name= values read for ai-training / ai-grounding
+AI_PREFERENCE_HEADER_BOTS = ("bingbot",)  # "ua: directive" X-Robots-Tag prefixes read for them
+AI_TRAINING_ROBOTS_GROUP = "__usage_ai-training"  # robots.txt pseudo user-agent: Disallow/Allow for training only
+
+AI_PREFERENCES_LEGACY_NOTE = (
+    "{directives} detected ({sources}): legacy Bing controls, to be replaced by ai-training/ai-grounding; "
+    "Microsoft stops reading them after {stop_date} (source: {source}). Confirm this is intended."
+)
+AI_PREFERENCES_RESTRICT_NOTE = (
+    "{preference}:{value} detected ({sources}): disallow reduces this page's visibility in Bing AI experiences; "
+    "neither choice guarantees inclusion (source: {source})."
+)
+AI_PREFERENCES_ROBOTS_NOTE = (
+    "robots.txt group {group} {state}: disallow reduces visibility in Bing AI experiences for training; "
+    "neither choice guarantees inclusion (source: {source})."
+)
 
 # Schema richness thresholds — graduated scoring (#394)
 SCHEMA_RICHNESS_HIGH = 5  # avg >= 5 attrs → full points (3pt)
@@ -782,6 +900,16 @@ CONTENT_MIN_WORDS = 300
 # Negative-signals thresholds
 BOILERPLATE_RATIO_THRESHOLD: float = 0.6  # page flagged as boilerplate-heavy above this ratio
 MIXED_SIGNALS_WORD_THRESHOLD: int = 1000  # H1 promises depth but body is below this word count
+EMPTY_LINKS_THRESHOLD: int = 3  # more empty/placeholder hrefs than this flags has_empty_links
+
+# Internal link verification (opt-in: ``geo audit --check-links``).
+# The only negative-signals check that emits HTTP requests. Without the flag the
+# broken-link fields stay None — "not verified", which is not the same as zero.
+LINK_CHECK_MAX_REQUESTS: int = 25  # hard cap on internal links fetched per page
+LINK_CHECK_TIMEOUT_SECONDS: int = 5  # short timeout: a slow link is unverifiable, not broken
+LINK_CHECK_BROKEN_STATUS: tuple[int, ...] = (404, 410)  # only these count as broken
+LINK_CHECK_BROKEN_THRESHOLD: int = 0  # more broken links than this flags has_broken_links
+LINK_CHECK_SAMPLES_CAP: int = 10  # max broken URLs kept in the result for reporting
 
 # Negative-signals score penalties (gap #1 — applied in scoring.py)
 NEGATIVE_PENALTY_HIGH: int = 5  # severity == "high" (4+ signals): -5pt
@@ -1030,6 +1158,9 @@ AI_DISCOVERY_SERVICE_NAME_MIN_LEN: int = 3
 # Google AI readiness rubric v2 thresholds
 AI_READINESS_IMAGE_ALT_MIN_RATIO: float = 0.9
 AI_READINESS_SCHEMA_NAME_MIN_LEN: int = 3
+# Redirect hops before the audited page from which the audit advises shortening the chain. Two hops are
+# routine (http to https, bare domain to www), so the advice starts at three. A judgment, not a published limit.
+REDIRECT_CHAIN_WARN_HOPS: int = 3
 AI_READINESS_FUTURE_TOLERANCE_DAYS: int = 1
 
 # ─── Score bands ─────────────────────────────────────────────────────────────
@@ -1054,3 +1185,161 @@ TTR_THRESHOLD = 0.40
 
 # Front-loading: keyword density threshold in first 30% of content
 FRONT_LOADING_DENSITY_THRESHOLD = 0.05
+
+# ─── geo align: prompt-to-content alignment (deterministic, no LLM) ──────────
+# How much of a prompt a page surface covers is weighted by how prominent the surface is. The weights and the
+# band thresholds are judgments, not measurements; they are constants so they can be changed in one place.
+ALIGN_SURFACE_WEIGHTS: dict[str, float] = {
+    "title": 1.0,
+    "h1": 1.0,
+    "meta_description": 0.9,
+    "heading": 0.9,
+    "passage": 0.8,
+}
+ALIGN_COVERED_MIN: float = 0.75
+ALIGN_PARTIAL_MIN: float = 0.4
+ALIGN_MAX_PROMPTS: int = 200
+ALIGN_MAX_PROMPT_CHARS: int = 300
+ALIGN_MAX_PROMPT_FILE_BYTES: int = 1_000_000
+ALIGN_MIN_TOKEN_LEN: int = 2
+ALIGN_PASSAGE_MIN_WORDS: int = 8
+ALIGN_PASSAGE_MAX_WORDS: int = 120
+ALIGN_BEST_PASSAGE_CHARS: int = 240
+ALIGN_STOPWORDS: frozenset[str] = frozenset(
+    [
+        "a",
+        "about",
+        "al",
+        "alla",
+        "alle",
+        "an",
+        "and",
+        "are",
+        "as",
+        "at",
+        "be",
+        "by",
+        "che",
+        "con",
+        "da",
+        "dei",
+        "del",
+        "della",
+        "delle",
+        "di",
+        "do",
+        "does",
+        "e",
+        "for",
+        "from",
+        "how",
+        "i",
+        "il",
+        "in",
+        "is",
+        "it",
+        "la",
+        "le",
+        "lo",
+        "of",
+        "on",
+        "or",
+        "per",
+        "the",
+        "to",
+        "un",
+        "una",
+        "what",
+        "when",
+        "where",
+        "which",
+        "who",
+        "why",
+        "with",
+    ]
+)
+
+# ─── geo lint: epistemic lint of page claims (deterministic heuristics, no LLM) ─────────────────────────────
+# Three families, all heuristics with false positives: a finding is a question to ask about the sentence, not a
+# verdict. Patterns are English and Italian. The numbers are judgments, kept here so they change in one place.
+LINT_MAX_FINDINGS: int = 50
+LINT_EXCERPT_CHARS: int = 160
+LINT_MIN_BLOCK_WORDS: int = 6
+LINT_DUPLICATE_BLOCKS_MIN: int = 5  # the same paragraph this many times is relevance flooding
+LINT_KEYWORD_LIST_MIN_ITEMS: int = 20  # a block that is a list of this many short items
+LINT_KEYWORD_LIST_MAX_ITEM_WORDS: int = 4
+LINT_STATISTIC_RE: str = (
+    r"\b\d{1,3}(?:[.,]\d+)?\s?%|\b\d+(?:[.,]\d+)?\s?x\b"
+    r"|\b\d+(?:[.,]\d+)?\s+times\s+(?:faster|slower|more|less|higher|lower|better|worse|greater|bigger|smaller|as)\b"
+    r"|\b(?:increase|reduce|grow|grew|boost|improve|cut|aument|riduc|cresc)\w*\s+(?:by\s+|del\s+|di\s+)?"
+    r"\d[\d.,]*\s?(?:%|x\b|times\b|percent\b|per cent\b|volte\b|punti\b)"
+)
+# A percentage in a price, fee, rate or discount is a tariff, not an outcome claim that needs a source.
+LINT_PRICING_CONTEXT_RE: str = (
+    r"[€$£]|\b(?:usd|eur|gbp|cents?)\b|\b(?:fees?|rates?|commissions?|cashback|back on|tax|vat|iva|discounts?|sconto"
+    r"|save|off|interest|apr|tariff\w*|commissione)\b"
+)
+LINT_EVIDENCE_RE: str = (
+    r"\bsources?\b|according to|\bstudy\b|\bsurvey\b|\breport\b|\bn\s?=\s?\d|\bsample\b|respondents|research by"
+    r"|\b(?:19|20)\d{2}\b|\bsecondo\b|\bfonte\b|\bstudio\b|\bindagine\b|\bsondaggio\b|\bcampione\b"
+)
+LINT_AUTHORITY_RE: str = (
+    r"award[- ]winning|#\s?1\b|\bnumber one\b|best[- ]in[- ]class|world[- ]class|market leader|\bleading provider\b"
+    r"|trusted by \d|as seen (?:in|on)|\bcertified\b|premiat\w+|leader di mercato|il migliore"
+)
+LINT_ABSOLUTE_RE: str = (
+    r"\bguarantee[sd]?\b|100\s?%\s?(?:guarantee|safe|accurate|effective|secure|organic|success)"
+    r"|\balways (?:works?|delivers?|ranks?|wins?)\b|\bnever fails?\b|\brisk[- ]free\b|\bzero risk\b|\bno side effects\b"
+    r"|garantit\w+|senza rischi|funziona sempre"
+)
+# A sentence that denies or softens the promise is not a promise: "does not guarantee", "almost always".
+LINT_NEGATION_RE: str = r"\b(?:not|no|never|cannot|without|non|mai|nessuna|neither)\b|n't\b|\b(?:almost|nearly|quasi)\b"
+LINT_QUALIFIER_RE: str = (
+    r"\bmay\b|\bmight\b|can vary|\bdepends?\b|\bup to\b|\btypically\b|\busually\b|results vary|terms apply"
+    r"|conditions|limitations?|\bexcept\b|\bunless\b|\bif\b|dipende|fino a|condizioni|di solito|in genere"
+)
+
+# ─── geo fanout: commercial sub-intent families (fixed templates, no LLM, not mined from data) ───────────────
+# An answer engine often fans a buying question out into narrower searches. These families are a checklist of the
+# usual ones, written by hand: they are not what any engine really issues, and {t} is the seed topic.
+FANOUT_FAMILIES: dict[str, tuple[str, ...]] = {
+    "price": ("{t} price", "how much does {t} cost", "{t} pricing plans"),
+    "comparison": ("{t} vs alternatives", "best alternatives to {t}", "{t} compared"),
+    "reviews": ("{t} reviews", "is {t} worth it", "{t} pros and cons"),
+    "how_to": ("how to choose {t}", "how to get started with {t}", "{t} step by step"),
+    "fit": ("{t} for small business", "{t} for beginners", "who is {t} for"),
+    "trust": ("is {t} safe", "{t} guarantee", "{t} support and contact"),
+    "free_options": ("free {t}", "{t} free trial", "{t} open source"),
+}
+FANOUT_MAX_SEED_CHARS: int = 120
+
+# ─── geo logs --ip-ranges: address ranges the vendors publish (checked 2026-11-21, each answered HTTP 200 with
+# {"creationTime", "prefixes": [{"ipv4Prefix" | "ipv6Prefix"}]}). Anthropic and Apple publish no file of this kind that
+# was checked, so ClaudeBot and Applebot visits can only be reported as unverifiable. File name -> (URL, bots).
+CRAWLER_RANGE_SOURCES: dict[str, tuple[str, tuple[str, ...]]] = {
+    "gptbot.json": ("https://openai.com/gptbot.json", ("GPTBot",)),
+    "searchbot.json": ("https://openai.com/searchbot.json", ("OAI-SearchBot",)),
+    "chatgpt-user.json": ("https://openai.com/chatgpt-user.json", ("ChatGPT-User",)),
+    "googlebot.json": ("https://developers.google.com/static/search/apis/ipranges/googlebot.json", ("Googlebot",)),
+    "perplexitybot.json": ("https://www.perplexity.ai/perplexitybot.json", ("PerplexityBot",)),
+    "perplexity-user.json": ("https://www.perplexity.ai/perplexity-user.json", ("Perplexity-User",)),
+    "bingbot.json": ("https://www.bing.com/toolbox/bingbot.json", ("Bingbot",)),
+}
+CRAWLER_RANGES_MAX_BYTES: int = 2_000_000
+
+# ─── geo fidelity: does a cited page carry the words of the claim next to its link ───
+FIDELITY_MAX_SOURCES: int = 10
+FIDELITY_MAX_CLAIMS: int = 40
+FIDELITY_MIN_CLAIM_WORDS: int = 5
+FIDELITY_MAX_ANSWER_CHARS: int = 20_000
+
+
+# ─── SERP providers for `geo citations` ──────────────────────────────────────
+# Opt-in sources that observe the real Google SERP (and its AI Overview) instead of asking an LLM.
+# Never part of provider auto-detection: each one must be passed with --provider and costs money.
+#   label    — name used in messages
+#   env_var  — environment variable holding the API key
+#   query_fn — attribute of geo_optimizer.core.serp_provider, looked up when called (tests patch it)
+SERP_PROVIDERS: dict[str, dict[str, str]] = {
+    "serpbase": {"label": "serpbase.dev", "env_var": "SERPBASE_API_KEY", "query_fn": "query_serpbase"},
+}
